@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using SMS_Bridge.Models;
 using SMS_Bridge.SmsProviders;
 
@@ -79,6 +80,63 @@ namespace SMS_Bridge.Services
             AddHeaders(request);
             using var response = await _httpClient.SendAsync(request);
             response.EnsureSuccessStatusCode();
+        }
+
+        // Appointments whose time falls between from and to (listAppointmentsByDateRange).
+        public Task<List<PrincipleAppointment>> ListAppointmentsAsync(string practiceId, DateTimeOffset from, DateTimeOffset to) =>
+            ListAllAsync(
+                $"{_options.ApiBaseUrl}/v1/appointments?practiceId={Uri.EscapeDataString(practiceId)}&from={Uri.EscapeDataString(from.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ"))}&to={Uri.EscapeDataString(to.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ"))}",
+                AppJsonSerializerContext.Default.PrinciplePagePrincipleAppointment,
+                appointment => appointment.Id);
+
+        // The patient's outbound texts (listSMSMessages).
+        public Task<List<PrincipleSmsMessage>> ListOutboundSmsMessagesAsync(string patientId) =>
+            ListAllAsync(
+                $"{_options.ApiBaseUrl}/v1/patients/{Uri.EscapeDataString(patientId)}/sms-messages?direction=outbound",
+                AppJsonSerializerContext.Default.PrinciplePagePrincipleSmsMessage,
+                message => message.Id);
+
+        private const int PageSize = 100;
+        private const int MaxPages = 1000;
+
+        // Follows meta.nextOffsetId to the last page. Principle answers an offsetId it can't place
+        // with the first page again, so a repeated row means the walk restarted, and is refused
+        // rather than counted twice.
+        private async Task<List<T>> ListAllAsync<T>(string url, JsonTypeInfo<PrinciplePage<T>> typeInfo, Func<T, string> id)
+        {
+            var rows = new List<T>();
+            var seen = new HashSet<string>();
+            string? offsetId = null;
+            for (var page = 0; page < MaxPages; page++)
+            {
+                var pageUrl = $"{url}&limit={PageSize}" + (offsetId == null ? "" : $"&offsetId={Uri.EscapeDataString(offsetId)}");
+                using var request = new HttpRequestMessage(HttpMethod.Get, pageUrl);
+                AddHeaders(request);
+                using var response = await _httpClient.SendAsync(request);
+                response.EnsureSuccessStatusCode();
+                var result = await response.Content.ReadFromJsonAsync(typeInfo)
+                    ?? throw new InvalidOperationException($"Principle returned an empty body for {pageUrl}");
+                foreach (var row in result.Data)
+                {
+                    if (!seen.Add(id(row)))
+                    {
+                        throw new InvalidOperationException($"Principle repeated row {id(row)} while paging {url}");
+                    }
+                    else
+                    {
+                        rows.Add(row);
+                    }
+                }
+
+                offsetId = result.Meta?.NextOffsetId;
+                if (string.IsNullOrEmpty(offsetId))
+                    return rows;
+                else
+                {
+                    // More pages follow
+                }
+            }
+            throw new InvalidOperationException($"Principle returned more than {MaxPages} pages for {url}");
         }
 
         private void AddHeaders(HttpRequestMessage request)

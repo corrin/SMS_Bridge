@@ -8,6 +8,8 @@ namespace SMS_Bridge.Models
         public string ApiBaseUrl { get; set; } = "https://api.principle.dental";
         public string[] PracticeIds { get; set; } = Array.Empty<string>();
         public int CacheTtlDays { get; set; } = 7;
+        // A missed text found later than this after Principle created it is given up on, not sent.
+        public int MissedSmsMaxAgeHours { get; set; } = 12;
     }
 
     public record PrincipleWebhookPayload(
@@ -41,6 +43,34 @@ namespace SMS_Bridge.Models
     public record PrinciplePatient(
         [property: JsonPropertyName("id")] string Id,
         [property: JsonPropertyName("practiceId")] string? PracticeId
+    );
+
+    // A list response. meta.nextOffsetId is absent on the last page; an offsetId Principle can't
+    // place is ignored and answers the first page again.
+    public record PrinciplePage<T>(
+        [property: JsonPropertyName("data")] List<T> Data,
+        [property: JsonPropertyName("meta")] PrinciplePageMeta? Meta
+    );
+
+    public record PrinciplePageMeta(
+        [property: JsonPropertyName("nextOffsetId")] string? NextOffsetId
+    );
+
+    public record PrincipleAppointment(
+        [property: JsonPropertyName("id")] string Id,
+        [property: JsonPropertyName("patientId")] string? PatientId
+    );
+
+    public record PrincipleSmsMessage(
+        [property: JsonPropertyName("id")] string Id,
+        [property: JsonPropertyName("body")] string? Body,
+        [property: JsonPropertyName("createdAt")] DateTimeOffset CreatedAt,
+        [property: JsonPropertyName("direction")] string? Direction,
+        [property: JsonPropertyName("patientId")] string? PatientId,
+        [property: JsonPropertyName("patientPhoneNumber")] string? PatientPhoneNumber,
+        [property: JsonPropertyName("practiceId")] string? PracticeId,
+        [property: JsonPropertyName("practicePhoneNumber")] string? PracticePhoneNumber,
+        [property: JsonPropertyName("status")] string? Status
     );
 
     public record PrincipleSmsMessageStatusUpdate(

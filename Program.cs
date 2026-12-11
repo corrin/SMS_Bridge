@@ -154,6 +154,7 @@ try
 
     builder.Services.AddSingleton(TimeProvider.System);
     builder.Services.AddSingleton<SmsQueueService>();
+    builder.Services.AddSingleton<PrincipleMissedSmsSweep>();
     builder.Services.AddSingleton(services => CallCentreWatchdog.For(
         (JustRemotePhoneSmsProvider)services.GetRequiredService<ISmsProvider>(),
         services.GetRequiredService<SmsQueueService>(),
@@ -164,6 +165,14 @@ try
 
     app.Services.GetRequiredService<ISmsProvider>(); // Force instantiation at startup
     app.Services.GetRequiredService<SmsQueueService>(); // Resumes texts stored before a restart without waiting for a new one
+    if (app.Services.GetRequiredService<PrincipleApiClient>().Enabled)
+    {
+        app.Services.GetRequiredService<PrincipleMissedSmsSweep>(); // Takes up texts Principle created while the bridge was down
+    }
+    else
+    {
+        // No Principle texts to miss
+    }
     if (configuredProviderType == SmsProviderType.JustRemotePhone)
     {
         app.Services.GetRequiredService<CallCentreWatchdog>(); // Starts watching Call Centre's connections to the phone

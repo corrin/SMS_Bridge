@@ -26,6 +26,8 @@ namespace SMS_Bridge
     [JsonSerializable(typeof(List<PrincipleOutboundSmsMapRecord>))]
     [JsonSerializable(typeof(PrincipleSmsMessageStatusUpdate))]
     [JsonSerializable(typeof(FailedSmsResponse))]
+    [JsonSerializable(typeof(PrinciplePage<PrincipleAppointment>))]
+    [JsonSerializable(typeof(PrinciplePage<PrincipleSmsMessage>))]
 
     internal partial class AppJsonSerializerContext : JsonSerializerContext
     {
