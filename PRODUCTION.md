@@ -64,7 +64,7 @@ Before switching, pause reminders, let the queue drain and check for unconfirmed
 
 The switch script installs a pinned build on first use. The installer adds the ping webhook alongside the existing incoming SMS webhook on service upgrades. Copy the release's warning script to reception. Call Centre operates independently of both heartbeat checks.
 
-On the sending phone, schedule one ordinary SMS containing only `SMS-BRIDGE-HEARTBEAT` to the practice number hourly at 55 minutes past the hour during practice hours (7am to 5pm daily), New Zealand time. Use one sender at a time so a second automation cannot mask a failure. The bridge accepts the marker from any number, ignoring capitalisation and surrounding whitespace. It never sends a test text or forwards the marker to Principle.
+On the sending phone, schedule one ordinary SMS containing only `SMS-BRIDGE-HEARTBEAT` to the practice number hourly from 6:55am through 5:55pm daily, New Zealand time. Use one sender at a time so a second automation cannot mask a failure. The bridge accepts the marker from any number, ignoring capitalisation and surrounding whitespace. It never sends a test text or forwards the marker to Principle.
 
 Set up the sending automation before rollout. Verify that the phone sends while locked, that the practice handset receives an SMS, and that `/smsgateway/phone-status` shows both a recent ping and the SMS heartbeat time. Any valid incoming SMS counts, including a patient reply. Only the exact marker is consumed. If the iPhone misses one send the next hourly message can still arrive without a warning. A successful heartbeat cannot verify a write to Principle.
 
