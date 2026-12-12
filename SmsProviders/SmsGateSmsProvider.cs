@@ -41,10 +41,9 @@ public sealed class SmsGateSmsProvider : ISmsProvider
         var local = SendWindow.PracticeTime(now);
         if (local.Hour is < 7 or >= 17) return false;
         // Allow one missed hourly test and five minutes for the next one to arrive.
-        var due = local.AddMinutes(-5);
-        var previousHour = new DateTimeOffset(due.Year, due.Month, due.Day, due.Hour - 1, 0, 0, due.Offset);
-        return previousHour.Hour >= 7 && previousHour >= _started
-            && (_lastReceivedSms == null || _lastReceivedSms < previousHour);
+        var cutoff = local.AddMinutes(-125);
+        return cutoff.Hour >= 7 && cutoff >= _started
+            && (_lastReceivedSms == null || _lastReceivedSms <= cutoff);
     }
 
     public async Task<PhoneStatusResponse> PhoneStatusAsync()
@@ -60,7 +59,7 @@ public sealed class SmsGateSmsProvider : ISmsProvider
             {
                 var now = _clock.GetUtcNow();
                 if (now - _lastPing >= TimeSpan.FromMinutes(10)) return new(false, "No gateway ping for 10 minutes");
-                if (MissingIncomingSms(now)) return new(false, "No incoming SMS across two hourly checks. Check the test sender and send a test SMS");
+                if (MissingIncomingSms(now)) return new(false, "No incoming SMS for 2 hours 5 minutes. Check the test sender and send a test SMS");
                 var ping = _pingIds.Count == 0 ? "Waiting for first gateway ping" : $"Last ping {(int)(now - _lastPing).TotalSeconds}s ago";
                 var sms = _lastReceivedSms is { } last ? $"last incoming SMS {SendWindow.PracticeTime(last):ddd HH:mm}" : "waiting for first incoming SMS";
                 return new(true, $"{ping}, {sms}");
