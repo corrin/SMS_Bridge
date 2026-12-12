@@ -6,7 +6,7 @@ namespace SMS_Bridge.SmsProviders
 
     public enum SmsProviderType
     {
-        JustRemotePhone,
+        SmsGate,
         Diafaan,
         ETxt,
         BuggyCodeNeedsFixing

@@ -1,0 +1,202 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using SMS_Bridge.Models;
+using SMS_Bridge.Services;
+
+namespace SMS_Bridge.SmsProviders;
+
+public sealed class SmsGateSmsProvider : ISmsProvider
+{
+    private readonly HttpClient _http;
+    private readonly SmsReceivedHandler _inbox;
+    private readonly byte[] _key;
+    private readonly ConcurrentDictionary<SmsBridgeId, MessageStatusRecord> _recent = new();
+
+    private readonly TimeProvider _clock;
+    private readonly DateTimeOffset _started;
+    private DateTimeOffset? _lastReceivedSms;
+    private readonly object _heartbeat = new();
+    private readonly Queue<string> _pingIds = new();
+    private DateTimeOffset _lastPing;
+
+    public SmsGateSmsProvider(HttpClient http, Configuration settings, SmsReceivedHandler inbox, TimeProvider? clock = null)
+    {
+        _clock = clock ?? TimeProvider.System;
+        _started = _lastPing = _clock.GetUtcNow();
+        string Setting(string name) => settings.GetRequiredProviderSetting("SmsGate", name);
+        _http = http;
+        _http.BaseAddress = new Uri(Setting("Url").TrimEnd('/') + "/");
+        _http.Timeout = TimeSpan.FromSeconds(5);
+        var auth = Convert.ToBase64String(Encoding.UTF8.GetBytes(Setting("Username") + ":" + Setting("Password")));
+        _http.DefaultRequestHeaders.Authorization = new("Basic", auth);
+        _key = Encoding.UTF8.GetBytes(Setting("SigningKey"));
+        _inbox = inbox;
+    }
+
+    private bool MissingIncomingSms(DateTimeOffset now)
+    {
+        var local = SendWindow.PracticeTime(now);
+        if (local.Hour is < 7 or >= 17) return false;
+        // Allow one missed hourly test and five minutes for the next one to arrive.
+        var cutoff = local.AddMinutes(-125);
+        return cutoff.Hour >= 7 && cutoff >= _started
+            && (_lastReceivedSms == null || _lastReceivedSms <= cutoff);
+    }
+
+    public async Task<PhoneStatusResponse> PhoneStatusAsync()
+    {
+        try
+        {
+            var hooks = await _http.GetFromJsonAsync<JsonElement[]>("webhooks");
+            bool Registered(string name) => hooks?.Any(h => h.GetProperty("event").GetString() == name
+                && h.GetProperty("url").GetString() == "https://office.massey-smiles.co.nz/smsgateway/webhooks/smsgate") == true;
+            if (!Registered("sms:received")) return new(false, "Incoming SMS webhook missing");
+            if (!Registered("system:ping")) return new(false, "Gateway ping webhook missing");
+            lock (_heartbeat)
+            {
+                var now = _clock.GetUtcNow();
+                if (now - _lastPing >= TimeSpan.FromMinutes(10)) return new(false, "No gateway ping for 10 minutes");
+                if (MissingIncomingSms(now)) return new(false, "No incoming SMS for 2 hours 5 minutes. Check the test sender and send a test SMS");
+                var ping = _pingIds.Count == 0 ? "Waiting for first gateway ping" : $"Last ping {(int)(now - _lastPing).TotalSeconds}s ago";
+                var sms = _lastReceivedSms is { } last ? $"last incoming SMS {SendWindow.PracticeTime(last):ddd HH:mm}" : "waiting for first incoming SMS";
+                return new(true, $"{ping}, {sms}");
+            }
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or KeyNotFoundException)
+        {
+            return new(false, "Check SMS Gateway service, Wi-Fi and credentials");
+        }
+    }
+
+    public async Task<IResult> ReceiveAsync(HttpRequest request)
+    {
+        var timestamp = request.Headers["X-Timestamp"].ToString();
+        var signature = request.Headers["X-Signature"].ToString();
+        if (!long.TryParse(timestamp, out var time) || Math.Abs((double)DateTimeOffset.UtcNow.ToUnixTimeSeconds() - time) > 300
+            || signature.Length != 64 || !signature.All(Uri.IsHexDigit))
+            return Results.Unauthorized();
+
+        using var body = new MemoryStream();
+        await request.Body.CopyToAsync(body, request.HttpContext.RequestAborted);
+        using var mac = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, _key);
+        mac.AppendData(body.GetBuffer(), 0, (int)body.Length);
+        mac.AppendData(Encoding.UTF8.GetBytes(timestamp));
+        if (!CryptographicOperations.FixedTimeEquals(mac.GetHashAndReset(), Convert.FromHexString(signature)))
+            return Results.Unauthorized();
+
+        Envelope? hook;
+        try { hook = JsonSerializer.Deserialize<Envelope>(body.GetBuffer().AsSpan(0, (int)body.Length), new JsonSerializerOptions(JsonSerializerDefaults.Web)); }
+        catch (JsonException) { return Results.BadRequest(); }
+        if (hook?.Payload is not { } sms || string.IsNullOrWhiteSpace(hook.DeviceId) || string.IsNullOrWhiteSpace(hook.Id))
+            return Results.BadRequest();
+        if (hook.Event == "system:ping" && sms.Health.ValueKind == JsonValueKind.Object)
+        {
+            lock (_heartbeat)
+            {
+                if (!_pingIds.Contains(hook.Id))
+                {
+                    _lastPing = _clock.GetUtcNow();
+                    _pingIds.Enqueue(hook.Id);
+                    // Gateway retries can span two days at five-minute ping intervals.
+                    if (_pingIds.Count > 2 * 24 * 12) _pingIds.Dequeue();
+                }
+            }
+            return Results.Ok();
+        }
+        if (hook.Event != "sms:received" || string.IsNullOrWhiteSpace(sms.Sender) || sms.Message == null || sms.ReceivedAt == default)
+            return Results.BadRequest();
+        lock (_heartbeat)
+        {
+            if (sms.ReceivedAt <= _clock.GetUtcNow().AddMinutes(1) &&
+                (_lastReceivedSms == null || sms.ReceivedAt > _lastReceivedSms))
+                _lastReceivedSms = sms.ReceivedAt;
+        }
+        if (sms.Message.Trim().Equals("SMS-BRIDGE-HEARTBEAT", StringComparison.OrdinalIgnoreCase)) return Results.Ok();
+
+        var id = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes(hook.DeviceId + "/" + hook.Id)).AsSpan(0, 16));
+        _inbox.ReceiveOnce(id, sms.Sender, sms.Message, sms.ReceivedAt.LocalDateTime);
+        return Results.Ok();
+    }
+
+    private record Envelope(string DeviceId, string Id, string Event, Payload Payload);
+    private record Payload(string? Sender, string? Message, DateTimeOffset ReceivedAt, JsonElement Health);
+
+    private static Guid AttemptId(SmsBridgeId id, int attempt) => attempt == 0 ? id.Value :
+        new Guid(SHA256.HashData(Encoding.UTF8.GetBytes($"{id.Value:D}/{attempt}")).AsSpan(0, 16));
+
+    public Task<(IResult, SmsBridgeId)> SendSms(SendSmsRequest request, SmsBridgeId id) => SubmitAsync(request, id, 0);
+
+    public async Task<(IResult, SmsBridgeId)> SubmitAsync(SendSmsRequest request, SmsBridgeId id, int attempt)
+    {
+        if (string.IsNullOrWhiteSpace(request.PhoneNumber) || request.PhoneNumber.IndexOfAny([',',';']) >= 0)
+            return (Results.BadRequest(), id);
+
+        var key = AttemptId(id, attempt);
+        using var prior = await _http.GetAsync($"message/{key:D}");
+        if (prior.StatusCode == HttpStatusCode.NotFound)
+        {
+            try
+            {
+                using var response = await _http.PostAsJsonAsync("message", new
+                {
+                    id = key, phoneNumbers = new[] { request.PhoneNumber },
+                    textMessage = new { text = request.Message }, ttl = 600, withDeliveryReport = false
+                });
+                if (response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)
+                    return (Results.BadRequest(), id);
+                if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
+                    return (Results.StatusCode(503), id);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
+            {
+                // The phone may have committed the request. Resolve its ID before any further send.
+            }
+        }
+        else prior.EnsureSuccessStatusCode();
+
+        _recent[id] = new(id, new(key), SmsStatus.Pending, DateTime.Now, DateTime.Now);
+        return (Results.Ok(), id);
+    }
+
+    public async Task<SmsStatus> CheckAsync(SmsBridgeId id, int attempt)
+    {
+        var key = AttemptId(id, attempt);
+        return await ReadStatusAsync(id, key);
+    }
+
+    private async Task<SmsStatus> ReadStatusAsync(SmsBridgeId id, Guid key)
+    {
+        try
+        {
+            var result = await _http.GetFromJsonAsync<JsonElement>($"message/{key:D}");
+            var state = result.GetProperty("state").GetString() switch
+            {
+                "Sent" or "Delivered" => SmsStatus.Delivered,
+                "Failed" or "Cancelled" => SmsStatus.Failed,
+                _ => SmsStatus.Pending
+            };
+            var now = DateTime.Now;
+            _recent[id] = new(id, new(key), state, _recent.GetValueOrDefault(id)?.SentAt ?? now, now);
+            foreach (var item in _recent.Where(pair => pair.Value.StatusAt < now.AddDays(-1)))
+                _recent.TryRemove(item.Key, out _);
+            return state;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or KeyNotFoundException)
+        {
+            return SmsStatus.Unknown;
+        }
+    }
+
+    public Task<SmsStatus> GetMessageStatus(SmsBridgeId id) => _recent.TryGetValue(id, out var r)
+        ? Task.FromResult(r.Status) : ReadStatusAsync(id, id.Value);
+    public ProviderMessageId? GetProviderMessageID(SmsBridgeId id) => _recent.GetValueOrDefault(id)?.ProviderMessageID;
+    public Task<IEnumerable<MessageStatusRecord>> GetRecentMessageStatuses() => Task.FromResult(_recent.Values.AsEnumerable());
+    public Task<IEnumerable<ReceiveSmsRequest>> GetReceivedMessages() => _inbox.GetReceivedMessages();
+    public Task<DeleteMessageResponse> DeleteReceivedMessage(SmsBridgeId id) => _inbox.DeleteReceivedMessage(id);
+    public string? SendBlockedReason() => null;
+    public bool ReportsSendOutcome => true;
+    public event Action<SmsBridgeId, SmsStatus>? SendOutcome { add { } remove { } }
+}

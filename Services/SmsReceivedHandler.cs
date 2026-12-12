@@ -17,22 +17,38 @@ namespace SMS_Bridge.Services
         private readonly SmsProviderType _SMSprovider; 
         private readonly PrincipleInboundSmsWriter? _principleInboundSmsWriter;
         private static DateTime _lastZeroMessagesLogTime = DateTime.Now;  // Used to throttle the "No messages found" log
-        private static readonly ConcurrentDictionary<SmsBridgeId, (ReceiveSmsRequest Sms, DateTime ReceivedAt)> _receivedMessages = new();
-        private static readonly object SaveLock = new object(); // Prevents concurrent file access during save operations
-        private static readonly string ReceivedMessagesDirectory = Path.Combine(AppData.BasePath, "msg_guids");
-        private static readonly string ReceivedMessagesFilePath = Path.Combine(
-            ReceivedMessagesDirectory,
-            $"{Environment.MachineName}_received_sms.json"
-        );
+        private readonly ConcurrentDictionary<SmsBridgeId, (ReceiveSmsRequest Sms, DateTime ReceivedAt)> _receivedMessages = new();
+        private readonly object SaveLock = new object(); // Prevents concurrent file access during save operations
+        private readonly string ReceivedMessagesDirectory;
+        private readonly string ReceivedMessagesFilePath;
 
         private readonly BridgeHealth _health;
 
-        public SmsReceivedHandler(SmsProviderType provider, BridgeHealth health, PrincipleInboundSmsWriter? principleInboundSmsWriter = null)
+        public SmsReceivedHandler(SmsProviderType provider, BridgeHealth health, PrincipleInboundSmsWriter? principleInboundSmsWriter = null, string? directory = null)
         {
+            ReceivedMessagesDirectory = directory ?? Path.Combine(AppData.BasePath, "msg_guids");
+            ReceivedMessagesFilePath = Path.Combine(ReceivedMessagesDirectory, $"{Environment.MachineName}_received_sms.json");
             _SMSprovider = provider;
             _health = health;
             _principleInboundSmsWriter = principleInboundSmsWriter;
             LoadReceivedMessagesFromDisk();
+        }
+
+        public void ReceiveOnce(Guid id, string sender, string text, DateTime receivedAt)
+        {
+            var bridgeId = new SmsBridgeId(id);
+            var sms = new ReceiveSmsRequest(bridgeId, new ProviderMessageId(id), sender, text, receivedAt);
+            lock (SaveLock)
+            {
+                var receipts = Path.Combine(ReceivedMessagesDirectory, "receipts");
+                Directory.CreateDirectory(receipts);
+                var receipt = Path.Combine(receipts, id.ToString("N"));
+                if (File.Exists(receipt)) return;
+                _receivedMessages[bridgeId] = (sms, DateTime.Now);
+                SaveReceivedMessagesToDisk();
+                File.WriteAllText(receipt, "");
+            }
+            _ = WritePrincipleInboundSmsAsync(sms, _health.Track($"inbound SMS {id}"));
         }
 
         public void HandleSmsReceived(string number, string contactLabel, string text, string providerMessageIdString)
@@ -113,7 +129,9 @@ namespace SMS_Bridge.Services
                         WriteIndented = true
                     });
 
-                    File.WriteAllText(ReceivedMessagesFilePath, json);
+                    var temp = ReceivedMessagesFilePath + ".tmp";
+                    File.WriteAllText(temp, json);
+                    File.Move(temp, ReceivedMessagesFilePath, overwrite: true);
 
                     Logger.LogInfo(
                         provider: _SMSprovider,
@@ -132,6 +150,7 @@ namespace SMS_Bridge.Services
                         providerMessageID: default,
                         details: $"Failed to save received messages: {ex.Message}"
                     );
+                    throw;
                 }
             }
         }

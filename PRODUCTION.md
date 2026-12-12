@@ -1,90 +1,121 @@
-# Production installation
+# SMS Gateway production runbook
 
-```text
-Principle -> HTTPS office.massey-smiles.co.nz:443 -> Caddy (on OPENDENTAL)
-          -> HTTP 127.0.0.1:5170 -> SMS_Bridge -> JustRemotePhone Call Centre -> phone
-```
+OPENDENTAL runs the SMS_Bridge Windows service under LocalService. Caddy accepts HTTPS on office.massey-smiles.co.nz and forwards to localhost port 5170. The handset runs [SMS Gateway for Android](https://docs.sms-gate.app/installation/) in local server mode. No Windows sign-in is required.
 
-The bridge runs on OPENDENTAL in MSAdministrator's session, beside Call Centre: the JustRemotePhone
-SDK drives Call Centre's desktop, so both need a signed-in session. MSAdministrator signs in
-automatically after a restart. Caddy belongs to the admin app
-([dental_practice_admin](https://github.com/corrin/dental_practice_admin)), whose install script
-sets it up and must run first; the bridge's install adds its own site to it,
-`C:\ProgramData\Caddy\sites\sms-bridge.caddy`.
+## After a restart
 
-The bridge has no window: a console window clicked into QuickEdit "Select" mode blocks every thread that logs, and closing it kills the bridge. It can't be a Windows service, because a service can't reach Call Centre's desktop. Its output is in `C:\ProgramData\SMS_Bridge\od_logs`. To stop it: `Stop-ScheduledTask 'SMS bridge'; Stop-Process -Name SMS_Bridge`. To start it: `Start-ScheduledTask 'SMS bridge'`.
+The Windows service starts automatically. Leave the desktop task disabled in gateway mode. On the phone, unlock once after a reboot and check Wi-Fi and mobile service. SMSGate uses Android's normal boot event, which can wait for the first unlock. Keep the PIN and screen lock. Confirm that the local service starts by itself, a fresh signed ping reaches the bridge and the next hourly SMS arrives. Check the handset inbox for replies around any outage.
 
-## Install and upgrade
+Check **Text check** in Dental Practice Admin. A failed check calls for checking both directions and the sending phone's automation. A passing check does not prove a patient received a text or that a reply reached Principle.
 
-In an elevated PowerShell on the server, as MSAdministrator:
+## Emergency return to Call Centre
+
+1. Pause reminders. Let current sends finish. Resolve uncertain sends against the phone before switching and keep the live message store in place. Pause the hourly test sender while using the desktop bridge.
+2. On the handset open **Remote Phone** and turn on **Service status**. Leave the pairing intact. Enable **Autostart** if staying on Call Centre. Keep SMSGate reachable until the switch removes its webhooks.
+3. Sign in as MSAdministrator. The desktop bridge launches Call Centre through its SDK. In elevated Windows PowerShell run the following.
 
 ```powershell
-Invoke-WebRequest https://raw.githubusercontent.com/corrin/SMS_Bridge/master/Scripts/install_bridge.ps1 -OutFile $env:TEMP\install_bridge.ps1; Set-ExecutionPolicy Bypass -Scope Process -Force; & $env:TEMP\install_bridge.ps1
+Set-Location 'C:\Program Files\SMS_Bridge_Switch'
+.\Switch-Sms.ps1 CallCentre
 ```
 
-It installs the latest GitHub release into `C:\Program Files\SMS_Bridge`, serves `office.massey-smiles.co.nz` through Caddy, registers the "SMS
-bridge" task that starts it at MSAdministrator's sign-in and restarts it if it stops, and opens
-port 5170 to reception only. On the first install it asks for Principle's API key and webhook
-signing secret, generates `BRIDGE_API_KEY`, and writes `C:\ProgramData\SMS_Bridge\install-settings.json`
-readable only by administrators and MSAdministrator; upgrades keep that file. `-Tag <release>`
-installs an earlier release, to roll back. When MSAdministrator is signed in, it starts the bridge
-and prints the build and the phone's state.
+4. Verify the connected phone status and a controlled round trip. Stop SMSGate and turn off its Start on boot. If webhook removal failed, check the handset for outstanding deliveries and remove the two bridge webhooks before reactivation. Reconcile replies across the switch. Both modes need a working handset.
 
-Before the first install, once, signed in to the server as MSAdministrator by Remote Desktop:
+The disabled desktop task and desktop installation are the fast recovery path. The admin-only `CallCentre-38e8f85` folder beside the switch contains a verified copy of the binaries, a SHA-256 manifest, the task XML and the old login entry. Use these only if the working installation is damaged. Keep current live configuration, queue and deduplication files. Restoring stale queue files risks duplicate texts.
 
-1. Install JustRemotePhone Call Centre, set it to start at sign-in, and pair the practice phone. A
-   phone pairs with one Call Centre, so unpair any other first.
-2. Sign MSAdministrator in automatically with Sysinternals
-   [Autologon](https://learn.microsoft.com/sysinternals/downloads/autologon), which stores the
-   password encrypted. Lock the screen when done; leave Remote Desktop by closing the window,
-   never by Sign out, which stops Call Centre and the bridge.
+## Switch between the two installations
 
-On the bridge's first start, Call Centre asks on the console whether to grant SMSBridge access. The window can be hidden (Call Centre is off the taskbar), and until someone ticks "remember answer" and clicks Grant, `phone-status` stays at `Call Centre: Connecting`. The grant is stored as `ServiceClients` in MSAdministrator's Call Centre `user.config`, encrypted per machine, so it cannot be copied from another PC.
-
-## Releasing
-
-A release is built where Call Centre is installed: the bridge compiles against JustRemotePhone's
-SDK (`RemotePhoneService.dll`), which releases leave out and the bridge loads from Call Centre's
-install at run time. From this repository, after merging to `master`:
+On OPENDENTAL keep [Switch-Sms.ps1](Scripts/Switch-Sms.ps1) in an administrator-controlled directory. Run from that directory in elevated Windows PowerShell. For the desktop option sign in as MSAdministrator and keep Call Centre paired.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File Scripts\publish_release.ps1
+.\Switch-Sms.ps1 Gateway
+.\Switch-Sms.ps1 CallCentre
+.\Switch-Sms.ps1 Status
 ```
 
-It builds a fresh clone of `master` self-contained for win-x64 and publishes it as a GitHub
-release named after the commit. Then run the install command on the server.
+Run **one** command for the desired mode. Status reports the active host only. The first Gateway run downloads the pinned, checksum-verified Windows build, prompts for the phone URL, username, password and webhook signing key, and saves them in an ACL-restricted file. Subsequent switches reuse both installations. The switch manages both gateway webhooks, disables the inactive host and checks phone status. It attempts to restore the previous host on failure when the queue permits.
 
-## Texts that can't go out
+For Gateway, start the local server and enable Start on boot before switching. Once verified, exit Call Centre, leave its independent Windows startup entry disabled, and turn off both Autostart and Service status in Remote Phone. Retain the disabled desktop task and pairing. Resume the hourly sender and verify a fresh heartbeat.
 
-The bridge holds a text while the phone can't send, and sends it once the phone is back: `phone-status` then shows `phone: Unknown`. A failed send is retried after 1, 5, then every 15 minutes. A text the phone never confirms within 10.5 minutes is resent once only, because it may have gone out. Held texts go out only between 08:00 and 20:00 New Zealand time, so a backlog that clears overnight waits for the morning; a text that arrives outside those hours goes straight out if the phone can send it. Principle texts are kept in `C:\ProgramData\SMS_Bridge\msg_guids`, so a restart resumes them.
+Before switching, pause reminders, let the queue drain and check for unconfirmed messages. The script checks the persisted Principle queue. Direct API sends live in memory and must finish first. Check for replies around the switch and verify a controlled round trip afterwards. If the phone API is offline during rollback, stop the Android gateway and clear its webhook and outstanding retries before reactivation. Do not assume cross-provider deduplication.
 
-The phone can also stop confirming while looking healthy: Call Centre stays `Connected`, the phone shows `Idle`, and every text is accepted but never sent (it doesn't appear in Call Centre's SMS list, and the phone shows it "Failed"). The phone normally confirms a text within seconds, so once one has waited 30 seconds the bridge holds the rest and `phone-status` reports `up: false` with `texts: phone accepted texts but confirmed none since <time>`. Every 15 minutes it sends one held text as a test; the first one confirmed releases the rest.
+## One-time handset setup
 
-The usual cause is Call Centre half-reconnecting after a network blip. It keeps two connections to the phone app: port 12331 for calls and the call log, and 12321 for texts, send results and phone-state events. Sometimes only 12331 comes back, and calls keep working while texts go nowhere. The bridge checks both connections every 30 seconds. When 12321 has been missing for 2 minutes while 12331 is up, or texts are going unconfirmed, it restarts Call Centre (`CallCentreRestart` in the log). That rebuilds both connections and doesn't drop a call in progress. It restarts at most once every 15 minutes, and at most twice until a restart is seen to work (a text confirmed, or both connections back); after that it logs `CallCentreRestartGaveUp` and `phone-status` says `restarted Call Centre 2 times without fixing it; restart the phone`. A phone that's off or off Wi-Fi has neither connection, so it is never restarted for.
+1. Schedule a quiet period. Pause new reminders, drain pending and unconfirmed sends, and check the handset against Principle. Keep the existing desktop install, pairing and scheduled task for rollback. Record the installed build from `/smsgateway/gateway-status` and back up the settings securely.
+2. Install the standard APK. Enable Local Server only, SMS send/receive permissions and Start on boot. Set SMSGate battery use to Unrestricted, disable automatic permission removal, and keep it out of sleeping and deep sleeping apps. Enable alerts and hide notification content on the lock screen. Reserve the current Wi-Fi MAC address in DHCP. Keep the API private. Version 1.79.6 serves HTTP on port 8080. Wi-Fi encryption alone leaves Basic credentials and SMS content unencrypted on the wired LAN. Prefer a protected link and never forward the phone port to the internet.
+3. Set a strong webhook signing key on the phone and enable automatic time on both hosts. Set [Settings → Ping](https://docs.sms-gate.app/features/ping/) to **300 seconds**. The switch script manages both `sms:received` and `system:ping` at the same callback. Disable RCS on this dedicated SMS handset. Keep the phone local API available for the installer's preflight.
+4. Preserve `C:\ProgramData\SMS_Bridge\install-settings.json` with the existing Principle and bridge keys. The switch script writes the following structure to a separate admin-only `C:\ProgramData\SMS_Bridge\smsgate.json`, replacing the examples with the local server credentials and the same signing key.
 
-After 4 sending hours (`QueueSettings:GiveUpAfterSendingHours`) the bridge gives up and logs `SendGaveUp`. The bridge marks each Principle message `sent` or `failed` in Principle, and `GET /smsgateway/failed-sms` (with `X-API-Key`) lists the given-up texts until a later text to the same number goes out. dental_practice_admin shows that list to staff, who phone the patient.
+```json
+{
+  "SmsSettings": { "Provider": "SmsGate" },
+  "Providers": {
+    "SmsGate": {
+      "Url": "https://phone.example.invalid/",
+      "Username": "<local username>",
+      "Password": "<local password>",
+      "SigningKey": "<webhook signing key>"
+    }
+  }
+}
+```
 
-Principle offers each text to the bridge once, by webhook, so to catch texts created while it was down, the bridge reads, a minute after startup and every 30 minutes after, the texts of every patient with an appointment from 7 days ago to 30 days ahead, and sends any pending text it hasn't seen (`PrincipleMissedSmsQueued`). Principle has no practice-wide list of texts, so a text to a patient with no appointment in that window, such as a recall, is not caught. A missed text found more than 12 hours after Principle created it (`Principle:MissedSmsMaxAgeHours`) isn't sent, since a late reminder is worse than none; it is marked `failed` in Principle and listed by `failed-sms` (`PrincipleMissedSmsTooOld`). A missed text that is sent gets its 4 sending hours from when the bridge found it, not from when Principle created it.
+## Heartbeat setup
 
-## SMS warning on reception
+The switch script installs a pinned build on first use. The installer adds the ping webhook alongside the existing incoming SMS webhook on service upgrades. Call Centre operates independently of both heartbeat checks.
 
-Principle doesn't report texts that fail to go out, and the bridge can't report its own crash. So a scheduled task on reception, separate from the bridge, runs `check-sms.ps1` every 5 minutes against the bridge on the server. If `phone-status` answers anything but `"up": true`, it shows reception a warning box. That covers the phone being off or disconnected, Call Centre being closed, the bridge being stopped, crashed or hung, and the server being unreachable. The box asks staff to restart the phone, then ring Corrin.
+On the sending phone, schedule one ordinary SMS containing only `SMS-BRIDGE-HEARTBEAT` to the practice number hourly from 6:55am through 5:55pm daily, New Zealand time. Use one sender at a time so a second automation cannot mask a failure. The bridge accepts the marker from any number, ignoring capitalisation and surrounding whitespace. It never sends a test text or forwards the marker to Principle.
 
-The box appears on the first failed check. Once dismissed, it reappears at most once an hour while texts still aren't going out, counted from the dismissal. The time of the last dismissal is kept in `%LOCALAPPDATA%\SMS_Bridge\warned-at` on reception, and a good check deletes it, so the next outage warns at once. If that file can't be read or written, the box shows on every check. The task never opens a second box while one is still open.
+Set up the sending automation before rollout. Verify that the phone sends while locked, that the practice handset receives an SMS, and that `/smsgateway/phone-status` shows both a recent ping and the SMS heartbeat time. Any valid incoming SMS counts, including a patient reply. Only the exact marker is consumed. If the iPhone misses one send the next hourly message can still arrive without a warning. A successful heartbeat cannot verify a write to Principle.
 
-`phone-status` returns `{"up": bool, "detail": "Call Centre: <state>, phone: <state>"}`, read live from the phone SDK on each request. `up` means Call Centre is connected and can see the phone, the phone is confirming the texts it's given, and no webhook, inbound text or send has been running for more than 5 minutes. A phone `Unknown` for under 3 minutes still counts as up, because it flips to Unknown for moments at a time; texts are held during those moments anyway. A stuck one makes it `false` and adds `, bridge: <operation> stuck <n>s` to `detail`, so a hung bridge warns reception even while the phone is fine.
+## Maintainer release and manual installation
 
-The release includes the script as `Scripts\check-sms.ps1`. Copy it to reception as `C:\ProgramData\SMS_Bridge\check-sms.ps1`. Then, signed in on reception as the user who will see the box, run this in PowerShell (no elevation needed), with `BRIDGE_API_KEY` from the server's `install-settings.json` and Corrin's number in place of the `<...>` values:
+After merging to master run `Scripts\publish_release.ps1` on the build machine. It publishes a self-contained win-x64 release from a fresh clone of master. Use the matching installer on OPENDENTAL in elevated PowerShell. The admin app's Caddy must already serve the sites directory.
 
 ```powershell
-$action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\ProgramData\SMS_Bridge\check-sms.ps1" -Url "http://192.168.192.30:5170/smsgateway/phone-status" -ApiKey "<BRIDGE_API_KEY>" -CorrinPhone "<number>"'
-$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)
-$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive
-$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0
-Register-ScheduledTask -TaskName 'SMS warning' -Action $action -Trigger $trigger -Principal $principal -Settings $settings
+Disable-ScheduledTask -TaskName 'SMS bridge'
+Stop-ScheduledTask -TaskName 'SMS bridge'
+# Register the phone webhook here.
+.\Scripts\install_bridge.ps1 -Tag <release-tag>
 ```
 
-`conhost.exe --headless` (Windows 11) runs the check with no console window. Launching `powershell.exe -WindowStyle Hidden` directly instead opens a terminal that takes focus for a moment every 5 minutes, which can swallow what reception is typing. Keep the quotes around all three values: a value with spaces otherwise splits into several arguments. With a missing or split value, `-NonInteractive` makes the script fail without showing a box, so acceptance check 5 must see the box appear.
+The installer leaves the desktop files in place, installs into `C:\Program Files\SMS_Bridge_Service` and starts service `SMS_Bridge`. On service upgrades run only the installer. Logs are under `C:\ProgramData\SMS_Bridge\od_logs`. Check the acceptance tests below before resuming reminders.
+
+## Manual recovery if the switch script cannot start Call Centre
+
+[Desktop source and installer at 11257c2](https://github.com/corrin/SMS_Bridge/tree/rollback/call-centre-11257c2). The installed desktop build is the first choice for rollback.
+
+1. Pause reminders. Let queued sends finish. Check SMS Gateway history, the phone's sent folder, received replies and Principle for missed or uncertain messages. A desktop restart can resend an awaiting message. Resolve any uncertain sends before starting the desktop bridge. Leave the current `msg_guids` store in place. Restoring an old snapshot can replay sends.
+2. In elevated PowerShell disable and stop the service if present. Remove both SMS Gateway webhooks, stop the phone gateway and disable its autostart. Ensure no gateway messages are still queued on the handset.
+
+```powershell
+if (Get-Service SMS_Bridge -ErrorAction SilentlyContinue) {
+    Set-Service SMS_Bridge -StartupType Disabled
+    Stop-Service SMS_Bridge
+}
+Get-Process SMS_Bridge -ErrorAction SilentlyContinue
+```
+
+3. With no bridge process running, start Remote Phone on the handset, sign in as MSAdministrator, reconnect Call Centre and run the following. If the task is missing, restore the exported task from the archive or use the desktop installer from the rollback branch with the **original desktop release tag**, never the latest release.
+
+```powershell
+Enable-ScheduledTask -TaskName 'SMS bridge'
+Start-ScheduledTask -TaskName 'SMS bridge'
+```
+
+4. Verify phone status and a controlled round trip. Reconcile messages during the gap manually. The two providers do not share receipt identifiers. Restore desktop sign-in arrangements if needed for unattended reboots.
+
+## Delivery behaviour
+
+The bridge polls the phone by attempt ID after submission and after service restart. Confirmed failures retry after 1, 5, then 15 minutes until the sending-hours deadline. Unresolved submissions are marked failed for manual checking after 15 minutes. Never resend an uncertain message without checking the handset. A sent status confirms dispatch rather than receipt by the patient.
+
+Incoming webhooks use HMAC-SHA256 over the raw body followed by the timestamp, with a five-minute clock tolerance. Receipt IDs suppress webhook retries even after deletion from the local inbox. Review `PrincipleInboundSmsFailed` and `PrincipleInboundSmsUnmatched` against the phone inbox. A saved reply does not guarantee a successful write to Principle.
+
+## Dental Practice Admin alerts
+
+Dental Practice Admin runs **Text check** every five minutes. Check the practice warning there. The next healthy check clears it automatically.
+
+Phone status checks both webhook registrations, outstanding confirmations and stuck bridge operations. Ten minutes without a signed ping, including after startup, raises a fault. From 7am until 5pm NZ time the bridge warns after 125 minutes without any incoming SMS, measured from opening, service startup or the last SMS, whichever is latest. The first possible warning is 9:05am. A 9:55am SMS covers a missed 10:55am test until noon. The phone receipt time prevents old webhook retries from clearing the warning. If the warning appears, check the sending phone and text the marker manually before assuming an outage.
 
 ## Principle setup and acceptance checks
 
@@ -92,27 +123,10 @@ Set Principle's webhook URL to `https://office.massey-smiles.co.nz/smsgateway/we
 
 Principle's built-in SMS must be off. While it is on, Principle sends each outbound message itself (the message shows `practicePhoneNumber: "TNZ"` and turns `sent` within seconds), so with the webhook enabled every patient gets the text twice, and replies to the TNZ number go straight into Principle, bypassing the bridge. With it off, outbound messages show `"Via API"` and stay `pending`.
 
-1. The install prints `gateway-status` and the phone's state; after pairing, `http://localhost:5170/smsgateway/phone-status` with the `X-API-Key` header returns `"up": true`, and so does `http://192.168.192.30:5170/smsgateway/phone-status` from reception. From any other LAN machine, port 5170 on the server should refuse or time out.
+1. The install prints `gateway-status` and the phone's state; after registration, `http://localhost:5170/smsgateway/phone-status` with the `X-API-Key` header returns `"up": true`, and Dental Practice Admin reports a successful **Text check**. From a LAN workstation, port 5170 on the server should refuse or time out.
 2. From outside the office, request `https://office.massey-smiles.co.nz/smsgateway/gateway-status` with `X-API-Key` set to `BRIDGE_API_KEY`. Expect HTTP 200 and the build identity, with a trusted certificate. Without that header, expect 401.
 3. Send an SMS from Principle to a controlled test patient/phone, then reply. Verify both directions and the `PrincipleOutboundSmsQueued` and `PrincipleInboundSmsCreated` log events.
-4. Restart the server without signing in. Confirm MSAdministrator signs in automatically, Call Centre reconnects to the phone, and the bridge answers.
-5. SMS warning, watched from reception: with everything working, no box appears within 5 minutes. Stop the bridge on the server: the box appears within 5 minutes. Dismiss it: no box reappears for an hour. Start the bridge again, wait for one good check, then turn the phone's Wi-Fi off: the box appears within 5 minutes, without waiting out the hour. Turn Wi-Fi back on and check `phone-status` shows `"up": true` again.
+4. Restart the server without signing in. Restart the handset, interrupt Wi-Fi, then restore it. Repeat a controlled round trip and verify one copy each way.
+5. During the planned handset outage, confirm that Dental Practice Admin reports the failure on its next Text check. After recovery, confirm the warning clears and a fresh incoming SMS appears in phone status.
 
 Opening the webhook in a browser sends GET; the endpoint requires POST. Test it with a signed Principle event. Debug mode redirects recipients in the general `/send-sms` endpoint, but Principle webhooks queue messages directly: do not rely on debug mode to redirect Principle test messages.
-
-## Troubleshooting
-
-| Symptom | Check |
-| --- | --- |
-| HTTPS fails or certificate is untrusted | DNS, the router's port forwards, `C:\ProgramData\Caddy\sites\sms-bridge.caddy`, and Caddy on the server (the admin app's install). |
-| Caddy returns 502 | The bridge: is MSAdministrator signed in, is the "SMS bridge" task running, and `C:\ProgramData\SMS_Bridge\od_logs`. |
-| The bridge won't start | `od_logs`; "Install JustRemotePhone Call Centre" means its SDK is missing from `C:\Program Files (x86)\JustPhone\CallCenter\SDK\bin`. |
-| Webhook returns 401 or invalid-signature 400 | Matching signing secret and Principle's signature/timestamp headers. |
-| `phone-status` stuck at `Call Centre: Connecting` | Call Centre's access prompt for SMSBridge is waiting on the console (see Install and upgrade). |
-| `phone-status` detail ends `bridge: … stuck <n>s` | The bridge is hung on that operation. Note the detail and the last lines of `od_logs`, then restart it: `Stop-ScheduledTask 'SMS bridge'; Stop-Process -Name SMS_Bridge; Start-ScheduledTask 'SMS bridge'`. |
-| Patients get each text twice | Principle's built-in SMS is still on. |
-| Gateway works but SMS fails | Call Centre, phone pairing, and the phone's connection (`phone-status`). |
-| `phone-status` detail ends `texts: phone accepted texts but confirmed none since …`; log shows `SendingHeld` and `SendingTest` | Call Centre takes texts but doesn't send them. The bridge restarts Call Centre itself; if the detail says it restarted twice without fixing it, restart the JustRemotePhone app on the phone, or the phone, then re-pair it with Call Centre. Held texts go out once a test text is confirmed. |
-| `phone-status` detail shows `phone: Unknown`; log shows `SendingHeld` | Call Centre can't reach the phone, so texts are held. Restart the phone or its Wi-Fi; held texts go out within seconds of `SendingResumed`. |
-
-[Scripts/collect-evidence.ps1](Scripts/collect-evidence.ps1) includes Caddy process/configuration discovery and bridge diagnostics. Adjust its historical log-date filters for a new incident. Its output can include patient information.

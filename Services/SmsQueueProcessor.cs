@@ -77,7 +77,7 @@ namespace SMS_Bridge.Services
 
             _providerType = provider switch
             {
-                JustRemotePhoneSmsProvider => SmsProviderType.JustRemotePhone,
+                SmsGateSmsProvider => SmsProviderType.SmsGate,
                 ETxtSmsProvider => SmsProviderType.ETxt,
                 DiafaanSmsProvider => SmsProviderType.Diafaan,
                 _ => SmsProviderType.BuggyCodeNeedsFixing // Fallback for unsupported providers
@@ -248,8 +248,8 @@ namespace SMS_Bridge.Services
                     // Happy case handled below
                 }
 
-                // The phone's result for a send made before the restart can no longer arrive.
-                if (record.Delivery!.Status == OutboundSmsStatus.AwaitingResult)
+                // SMS Gateway keeps the attempt available for polling across bridge restarts.
+                if (record.Delivery!.Status == OutboundSmsStatus.AwaitingResult && _provider is not SmsGateSmsProvider)
                 {
                     await TimedOutAsync(smsBridgeId, _jobs[smsBridgeId]);
                 }
@@ -264,6 +264,8 @@ namespace SMS_Bridge.Services
         private async Task SendDueAsync()
         {
             var now = _clock.GetUtcNow();
+            if (_provider is SmsGateSmsProvider gateway)
+                await CheckGatewayAsync(gateway, now);
             var due = _jobs
                 .Where(j => j.Value.Delivery.Status == OutboundSmsStatus.Pending
                          && (j.Value.Delivery.NextAttemptAt ?? DateTimeOffset.MinValue) <= now)
@@ -408,29 +410,6 @@ namespace SMS_Bridge.Services
         public DateTimeOffset? LastConfirmedAt =>
             Interlocked.Read(ref _lastConfirmedTicks) is var ticks and not 0 ? new DateTimeOffset(ticks, TimeSpan.Zero) : null;
 
-        // Restarts Call Centre while holding the queue lock, so no text is handed to the new one
-        // before the old one's texts are dealt with. A fresh Call Centre can't report on texts given
-        // to the one it replaced: each is resent once, as after a timeout.
-        public async Task RestartCallCentreAsync(Action restart)
-        {
-            await _lock.WaitAsync();
-            try
-            {
-                restart();
-                foreach (var (smsBridgeId, job) in _jobs.Where(j => j.Value.Delivery.Status == OutboundSmsStatus.AwaitingResult).ToList())
-                {
-                    await TimedOutAsync(smsBridgeId, job);
-                }
-                _unconfirmedSince = null;
-                _lastTestAt = null;
-                _notConfirming = null;
-            }
-            finally
-            {
-                _lock.Release();
-            }
-        }
-
         // Texts going nowhere mean texts aren't going out, however healthy the phone link looks.
         public PhoneStatusResponse WithSends(PhoneStatusResponse phone)
         {
@@ -440,6 +419,20 @@ namespace SMS_Bridge.Services
                 : new PhoneStatusResponse(Up: false, Detail: $"{phone.Detail}, texts: {notConfirming}");
         }
 
+        private async Task CheckGatewayAsync(SmsGateSmsProvider gateway, DateTimeOffset now)
+        {
+            foreach (var (id, job) in _jobs.Where(x => x.Value.Delivery.Status == OutboundSmsStatus.AwaitingResult).ToList())
+            {
+                var status = await gateway.CheckAsync(id, job.Delivery.GatewayAttempt);
+                if (status == SmsStatus.Delivered)
+                    await FinishAsync(id, job, OutboundSmsStatus.Sent, null);
+                else if (status == SmsStatus.Failed)
+                    await SendFailedAsync(id, job, "Gateway reported send failure", confirmedFailure: true);
+                else if (now - job.Delivery.SentAt > TimeSpan.FromMinutes(15))
+                    await FinishAsync(id, job, OutboundSmsStatus.Failed, "Gateway outcome uncertain, check handset before resending");
+            }
+        }
+
         private async Task SendAsync(SmsBridgeId smsBridgeId, Job job)
         {
             using var _ = _health.Track($"SMS send {smsBridgeId}");
@@ -447,7 +440,9 @@ namespace SMS_Bridge.Services
             int? statusCode = null;
             try
             {
-                var (result, _) = await _provider.SendSms(job.Request, smsBridgeId);
+                var (result, _) = _provider is SmsGateSmsProvider gate
+                    ? await gate.SubmitAsync(job.Request, smsBridgeId, job.Delivery.GatewayAttempt)
+                    : await _provider.SendSms(job.Request, smsBridgeId);
                 statusCode = (result as IStatusCodeHttpResult)?.StatusCode;
                 error = statusCode is { } code && code != 200 ? $"send failed with status {code}" : null;
             }
@@ -555,7 +550,7 @@ namespace SMS_Bridge.Services
         }
 
         // The text didn't go out; try again later, sooner for the first failures.
-        private async Task SendFailedAsync(SmsBridgeId smsBridgeId, Job job, string error)
+        private async Task SendFailedAsync(SmsBridgeId smsBridgeId, Job job, string error, bool confirmedFailure = false)
         {
             var attempts = job.Delivery.Attempts + 1;
             var delay = RetryDelays[Math.Min(attempts, RetryDelays.Length) - 1];
@@ -568,6 +563,8 @@ namespace SMS_Bridge.Services
             {
                 Status = OutboundSmsStatus.Pending,
                 Attempts = attempts,
+                // A failed status lookup must preserve the ID of a potentially accepted send.
+                GatewayAttempt = job.Delivery.GatewayAttempt + (confirmedFailure ? 1 : 0),
                 NextAttemptAt = _clock.GetUtcNow() + delay,
                 LastError = error
             });

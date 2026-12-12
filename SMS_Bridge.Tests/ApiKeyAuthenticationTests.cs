@@ -22,7 +22,7 @@ public class ApiKeyAuthenticationTests : IAsyncLifetime
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.WebHost.UseTestServer();
-        builder.Services.AddApiKeyAuthentication(ApiKey, SmsProviderType.JustRemotePhone);
+        builder.Services.AddApiKeyAuthentication(ApiKey, SmsProviderType.SmsGate);
         _app = builder.Build();
 
         var gateway = _app.MapGroup("/smsgateway");

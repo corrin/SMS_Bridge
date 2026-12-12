@@ -4,18 +4,18 @@ A lightweight SMS bridge application that integrates with multiple SMS providers
 
 ## Features
 - Supports multiple SMS providers:
-  - JustRemotePhone
+  - SMS Gateway for Android
   - eTXT (stub implementation)
   - Diafaan (stub implementation)
 - Queue-based SMS sending with clear logging and error handling.
 - Fail-fast configuration for reliable operation.
-- Runs in the signed-in session beside Call Centre: windowless in Release builds, with a console in Debug.
+- Runs as a Windows service.
 
 ## Production installation
 
 Follow [PRODUCTION.md](PRODUCTION.md) for installing, upgrading, releasing, and verification.
 
-Production requires **SMS_Bridge, JustRemotePhone Call Centre with a connected phone, and Caddy**. Caddy serves `https://office.massey-smiles.co.nz` and forwards requests to the bridge's HTTP listener on port 5170. Caddy handles certificates outside the .NET application.
+Production requires **SMS_Bridge, SMS Gateway for Android in local mode, and Caddy**. Caddy serves `https://office.massey-smiles.co.nz` and forwards requests to the bridge's HTTP listener on port 5170. Caddy handles certificates outside the .NET application.
 
 ## Development
 
