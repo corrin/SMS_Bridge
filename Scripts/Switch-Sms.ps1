@@ -45,8 +45,8 @@ function Initialize-Gateway {
     if (Get-Service $serviceName -ErrorAction SilentlyContinue) { return }
     $zip = Join-Path $env:TEMP ([guid]::NewGuid().ToString() + '.zip')
     try {
-        Invoke-WebRequest -UseBasicParsing 'https://github.com/corrin/SMS_Bridge/releases/download/34090c5/SMS_Bridge-34090c5.zip' -OutFile $zip
-        if ((Get-FileHash $zip).Hash -ne '33184784D9800FBDDA8B357B084399207F663B305924965A52192B209487DA97') {
+        Invoke-WebRequest -UseBasicParsing 'https://github.com/corrin/SMS_Bridge/releases/download/4d8c15e/SMS_Bridge-4d8c15e.zip' -OutFile $zip
+        if ((Get-FileHash $zip).Hash -ne 'E4306DE852D8425BFA11634EDCCD4A6911BD672C434995209AA27E7C7C35EB22') {
             throw 'Package checksum failed.'
         }
         Expand-Archive -LiteralPath $zip -DestinationPath $root -Force
