@@ -17,7 +17,7 @@ public sealed class SmsGateSmsProvider : ISmsProvider
 
     private readonly TimeProvider _clock;
     private readonly DateTimeOffset _started;
-    private DateTimeOffset? _lastSmsHeartbeat;
+    private DateTimeOffset? _lastReceivedSms;
     private readonly object _heartbeat = new();
     private readonly Queue<string> _pingIds = new();
     private DateTimeOffset _lastPing;
@@ -36,15 +36,15 @@ public sealed class SmsGateSmsProvider : ISmsProvider
         _inbox = inbox;
     }
 
-    private bool MissingSmsHeartbeat(DateTimeOffset now)
+    private bool MissingIncomingSms(DateTimeOffset now)
     {
         var local = SendWindow.PracticeTime(now);
         if (local.Hour is < 7 or >= 17) return false;
-        // During the five-minute grace period the previous hour is still due.
+        // Allow one missed hourly test and five minutes for the next one to arrive.
         var due = local.AddMinutes(-5);
-        var hour = new DateTimeOffset(due.Year, due.Month, due.Day, due.Hour, 0, 0, due.Offset);
-        return hour.Hour >= 7 && hour >= _started
-            && (_lastSmsHeartbeat == null || _lastSmsHeartbeat < hour);
+        var previousHour = new DateTimeOffset(due.Year, due.Month, due.Day, due.Hour - 1, 0, 0, due.Offset);
+        return previousHour.Hour >= 7 && previousHour >= _started
+            && (_lastReceivedSms == null || _lastReceivedSms < previousHour);
     }
 
     public async Task<PhoneStatusResponse> PhoneStatusAsync()
@@ -60,9 +60,9 @@ public sealed class SmsGateSmsProvider : ISmsProvider
             {
                 var now = _clock.GetUtcNow();
                 if (now - _lastPing >= TimeSpan.FromMinutes(10)) return new(false, "No gateway ping for 10 minutes");
-                if (MissingSmsHeartbeat(now)) return new(false, "Hourly SMS heartbeat missing");
+                if (MissingIncomingSms(now)) return new(false, "No incoming SMS across two hourly checks. Check the test sender and send a test SMS");
                 var ping = _pingIds.Count == 0 ? "Waiting for first gateway ping" : $"Last ping {(int)(now - _lastPing).TotalSeconds}s ago";
-                var sms = _lastSmsHeartbeat is { } last ? $"last SMS heartbeat {SendWindow.PracticeTime(last):ddd HH:mm}" : "waiting for first SMS heartbeat";
+                var sms = _lastReceivedSms is { } last ? $"last incoming SMS {SendWindow.PracticeTime(last):ddd HH:mm}" : "waiting for first incoming SMS";
                 return new(true, $"{ping}, {sms}");
             }
         }
@@ -109,16 +109,13 @@ public sealed class SmsGateSmsProvider : ISmsProvider
         }
         if (hook.Event != "sms:received" || string.IsNullOrWhiteSpace(sms.Sender) || sms.Message == null || sms.ReceivedAt == default)
             return Results.BadRequest();
-        if (sms.Message.Trim().Equals("SMS-BRIDGE-HEARTBEAT", StringComparison.OrdinalIgnoreCase))
+        lock (_heartbeat)
         {
-            lock (_heartbeat)
-            {
-                if (sms.ReceivedAt <= _clock.GetUtcNow().AddMinutes(1) &&
-                    (_lastSmsHeartbeat == null || sms.ReceivedAt > _lastSmsHeartbeat))
-                    _lastSmsHeartbeat = sms.ReceivedAt;
-            }
-            return Results.Ok();
+            if (sms.ReceivedAt <= _clock.GetUtcNow().AddMinutes(1) &&
+                (_lastReceivedSms == null || sms.ReceivedAt > _lastReceivedSms))
+                _lastReceivedSms = sms.ReceivedAt;
         }
+        if (sms.Message.Trim().Equals("SMS-BRIDGE-HEARTBEAT", StringComparison.OrdinalIgnoreCase)) return Results.Ok();
 
         var id = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes(hook.DeviceId + "/" + hook.Id)).AsSpan(0, 16));
         _inbox.ReceiveOnce(id, sms.Sender, sms.Message, sms.ReceivedAt.LocalDateTime);

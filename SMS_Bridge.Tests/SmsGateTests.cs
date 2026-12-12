@@ -68,7 +68,7 @@ public class SmsGateTests : IDisposable
     }
 
     [Fact]
-    public async Task External_heartbeat_matches_only_the_marker_from_any_sender_and_sends_nothing()
+    public async Task One_missed_test_is_tolerated_and_any_new_sms_restores_health()
     {
         const string marker = "SMS-BRIDGE-HEARTBEAT";
         var clock = new FrozenClock();
@@ -82,8 +82,18 @@ public class SmsGateTests : IDisposable
 
         clock.Now = first.AddHours(1).AddMinutes(5);
         await gateway.ReceiveAsync(Hook("ping2", ping: true));
+        Assert.True((await gateway.PhoneStatusAsync()).Up);
+        clock.Now = first.AddHours(2).AddMinutes(5);
+        await gateway.ReceiveAsync(Hook("ping3", ping: true));
         await gateway.ReceiveAsync(Hook("early", message: marker, receivedAt: first));
+        var forged = Hook("forged", receivedAt: clock.Now);
+        forged.Headers["X-Signature"] = new string('0', 64);
+        await gateway.ReceiveAsync(forged);
+        Assert.False((await gateway.PhoneStatusAsync()).Up);
         await gateway.ReceiveAsync(Hook("patient", message: marker + " please call", receivedAt: clock.Now));
+        Assert.True((await gateway.PhoneStatusAsync()).Up);
+        clock.Now = clock.Now.AddHours(2);
+        await gateway.ReceiveAsync(Hook("ping4", ping: true));
         Assert.False((await gateway.PhoneStatusAsync()).Up);
         await gateway.ReceiveAsync(Hook("late", "0219999999", " sms-bridge-heartbeat ", receivedAt: clock.Now));
         Assert.True((await gateway.PhoneStatusAsync()).Up);
@@ -92,15 +102,16 @@ public class SmsGateTests : IDisposable
     }
 
     [Fact]
-    public async Task Hourly_sms_is_due_five_minutes_after_opening_and_stops_at_closing()
+    public async Task Two_missed_checks_warn_at_0805_and_stop_at_1700_practice_time()
     {
         var clock = new FrozenClock();
         var gateway = Provider(clock);
-        clock.Now = clock.Now.AddMinutes(5);
+        clock.Now = clock.Now.AddMinutes(65);
+        await gateway.ReceiveAsync(Hook("morning", ping: true));
         Assert.True((await gateway.PhoneStatusAsync()).Up);
         clock.Now = clock.Now.AddMinutes(1);
         Assert.False((await gateway.PhoneStatusAsync()).Up);
-        clock.Now = clock.Now.AddHours(9).AddMinutes(54);
+        clock.Now = clock.Now.AddHours(8).AddMinutes(54);
         await gateway.ReceiveAsync(Hook("afternoon", ping: true));
         Assert.False((await gateway.PhoneStatusAsync()).Up);
         clock.Now = clock.Now.AddMinutes(1);
