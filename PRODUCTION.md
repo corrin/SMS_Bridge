@@ -62,7 +62,7 @@ Before switching, pause reminders, let the queue drain and check for unconfirmed
 
 ## Heartbeat setup
 
-The switch script installs a pinned build on first use. The installer adds the ping webhook alongside the existing incoming SMS webhook on service upgrades. Copy the release's warning script to reception. Call Centre operates independently of both heartbeat checks.
+The switch script installs a pinned build on first use. The installer adds the ping webhook alongside the existing incoming SMS webhook on service upgrades. Call Centre operates independently of both heartbeat checks.
 
 On the sending phone, schedule one ordinary SMS containing only `SMS-BRIDGE-HEARTBEAT` to the practice number hourly from 6:55am through 5:55pm daily, New Zealand time. Use one sender at a time so a second automation cannot mask a failure. The bridge accepts the marker from any number, ignoring capitalisation and surrounding whitespace. It never sends a test text or forwards the marker to Principle.
 
@@ -111,25 +111,11 @@ The bridge polls the phone by attempt ID after submission and after service rest
 
 Incoming webhooks use HMAC-SHA256 over the raw body followed by the timestamp, with a five-minute clock tolerance. Receipt IDs suppress webhook retries even after deletion from the local inbox. Review `PrincipleInboundSmsFailed` and `PrincipleInboundSmsUnmatched` against the phone inbox. A saved reply does not guarantee a successful write to Principle.
 
-## SMS warning on reception
+## Dental Practice Admin alerts
 
-The separate reception task, when installed, runs `check-sms.ps1` every 5 minutes against the bridge on the server. If `phone-status` answers anything but `"up": true`, it shows reception a warning box. That covers the phone being off or disconnected, SMS Gateway being stopped, the bridge being stopped, crashed or hung, and the server being unreachable. After a restart staff must unlock the handset once.
+Dental Practice Admin runs **Text check** every five minutes. Check the practice warning there. The next healthy check clears it automatically.
 
-The box appears on the first failed check. Once dismissed, it reappears at most once an hour while texts still aren't going out, counted from the dismissal. The time of the last dismissal is kept in `%LOCALAPPDATA%\SMS_Bridge\warned-at` on reception, and a good check deletes it, so the next outage warns at once. If that file can't be read or written, the box shows on every check. The task never opens a second box while one is still open.
-
-Phone status checks both webhook registrations, outstanding confirmations and stuck bridge operations. Ten minutes without a signed ping, including after startup, raises a fault. From 7am until 5pm NZ time the bridge warns after 125 minutes without any incoming SMS, measured from opening, service startup or the last SMS, whichever is latest. The first possible warning is 9:05am. A 9:55am SMS covers a missed 10:55am test until noon. The phone receipt time prevents old webhook retries from clearing the warning. If the warning appears, check the sending phone and text the marker manually before assuming an outage. The warning appears on reception's next check while signed in.
-
-The release includes the script as `Scripts\check-sms.ps1`. Copy it to reception as `C:\ProgramData\SMS_Bridge\check-sms.ps1`. Then, signed in on reception as the user who will see the box, run this in PowerShell (no elevation needed), with `BRIDGE_API_KEY` from the server's `install-settings.json` and Corrin's number in place of the `<...>` values:
-
-```powershell
-$action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\ProgramData\SMS_Bridge\check-sms.ps1" -Url "http://192.168.192.30:5170/smsgateway/phone-status" -ApiKey "<BRIDGE_API_KEY>" -CorrinPhone "<number>"'
-$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 5)
-$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive
-$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0
-Register-ScheduledTask -TaskName 'SMS warning' -Action $action -Trigger $trigger -Principal $principal -Settings $settings
-```
-
-`conhost.exe --headless` (Windows 11) runs the check with no console window. Launching `powershell.exe -WindowStyle Hidden` directly instead opens a terminal that takes focus for a moment every 5 minutes, which can swallow what reception is typing. Keep the quotes around all three values: a value with spaces otherwise splits into several arguments. With a missing or split value, `-NonInteractive` makes the script fail without showing a box, so acceptance check 5 must see the box appear.
+Phone status checks both webhook registrations, outstanding confirmations and stuck bridge operations. Ten minutes without a signed ping, including after startup, raises a fault. From 7am until 5pm NZ time the bridge warns after 125 minutes without any incoming SMS, measured from opening, service startup or the last SMS, whichever is latest. The first possible warning is 9:05am. A 9:55am SMS covers a missed 10:55am test until noon. The phone receipt time prevents old webhook retries from clearing the warning. If the warning appears, check the sending phone and text the marker manually before assuming an outage.
 
 ## Principle setup and acceptance checks
 
@@ -137,10 +123,10 @@ Set Principle's webhook URL to `https://office.massey-smiles.co.nz/smsgateway/we
 
 Principle's built-in SMS must be off. While it is on, Principle sends each outbound message itself (the message shows `practicePhoneNumber: "TNZ"` and turns `sent` within seconds), so with the webhook enabled every patient gets the text twice, and replies to the TNZ number go straight into Principle, bypassing the bridge. With it off, outbound messages show `"Via API"` and stay `pending`.
 
-1. The install prints `gateway-status` and the phone's state; after registration, `http://localhost:5170/smsgateway/phone-status` with the `X-API-Key` header returns `"up": true`, and so does `http://192.168.192.30:5170/smsgateway/phone-status` from reception. From any other LAN machine, port 5170 on the server should refuse or time out.
+1. The install prints `gateway-status` and the phone's state; after registration, `http://localhost:5170/smsgateway/phone-status` with the `X-API-Key` header returns `"up": true`, and Dental Practice Admin reports a successful **Text check**. From any other LAN machine, port 5170 on the server should refuse or time out.
 2. From outside the office, request `https://office.massey-smiles.co.nz/smsgateway/gateway-status` with `X-API-Key` set to `BRIDGE_API_KEY`. Expect HTTP 200 and the build identity, with a trusted certificate. Without that header, expect 401.
 3. Send an SMS from Principle to a controlled test patient/phone, then reply. Verify both directions and the `PrincipleOutboundSmsQueued` and `PrincipleInboundSmsCreated` log events.
 4. Restart the server without signing in. Restart the handset, interrupt Wi-Fi, then restore it. Repeat a controlled round trip and verify one copy each way.
-5. SMS warning, watched from reception: with everything working, no box appears within 5 minutes. Stop the bridge on the server: the box appears within 5 minutes. Dismiss it: no box reappears for an hour. Start the bridge again, wait for one good check, then turn the phone's Wi-Fi off: the box appears within 5 minutes, without waiting out the hour. Turn Wi-Fi back on and check `phone-status` shows `"up": true` again.
+5. During the planned handset outage, confirm that Dental Practice Admin reports the failure on its next Text check. After recovery, confirm the warning clears and a fresh incoming SMS appears in phone status.
 
 Opening the webhook in a browser sends GET; the endpoint requires POST. Test it with a signed Principle event. Debug mode redirects recipients in the general `/send-sms` endpoint, but Principle webhooks queue messages directly: do not rely on debug mode to redirect Principle test messages.
