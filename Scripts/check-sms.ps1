@@ -62,7 +62,7 @@ if (-not $NoBox) {
     # A hidden topmost owner keeps the box above whatever reception has open.
     $owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
     [System.Windows.Forms.MessageBox]::Show($owner,
-        "Patient texts may not be sending or arriving. Check the phone inbox for missed replies, Wi-Fi and mobile coverage. Try restarting the phone. If the problem lasts 15 minutes, ring Corrin on $CorrinPhone. Confirm tomorrow's appointments by phone until service returns.",
+        "Patient texts or replies may be delayed. If the practice phone restarted, unlock it once with its PIN. Check the inbox for missed replies, mobile coverage and Wi-Fi. If the problem lasts 15 minutes, ring Corrin on $CorrinPhone. Confirm tomorrow's appointments by phone until service returns.",
         "SMS warning", "OK", "Warning") | Out-Null
     $owner.Dispose()
 }

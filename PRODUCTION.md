@@ -113,7 +113,7 @@ Incoming webhooks use HMAC-SHA256 over the raw body followed by the timestamp, w
 
 ## SMS warning on reception
 
-Principle doesn't report texts that fail to go out, and the bridge can't report its own crash. So a scheduled task on reception, separate from the bridge, runs `check-sms.ps1` every 5 minutes against the bridge on the server. If `phone-status` answers anything but `"up": true`, it shows reception a warning box. That covers the phone being off or disconnected, SMS Gateway being stopped, the bridge being stopped, crashed or hung, and the server being unreachable. The box asks staff to restart the phone, then ring Corrin.
+The separate reception task, when installed, runs `check-sms.ps1` every 5 minutes against the bridge on the server. If `phone-status` answers anything but `"up": true`, it shows reception a warning box. That covers the phone being off or disconnected, SMS Gateway being stopped, the bridge being stopped, crashed or hung, and the server being unreachable. After a restart staff must unlock the handset once.
 
 The box appears on the first failed check. Once dismissed, it reappears at most once an hour while texts still aren't going out, counted from the dismissal. The time of the last dismissal is kept in `%LOCALAPPDATA%\SMS_Bridge\warned-at` on reception, and a good check deletes it, so the next outage warns at once. If that file can't be read or written, the box shows on every check. The task never opens a second box while one is still open.
 
