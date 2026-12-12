@@ -36,8 +36,15 @@ Before the first install, once, signed in to the server as MSAdministrator by Re
    phone pairs with one Call Centre, so unpair any other first.
 2. Sign MSAdministrator in automatically with Sysinternals
    [Autologon](https://learn.microsoft.com/sysinternals/downloads/autologon), which stores the
-   password encrypted. Lock the screen when done; leave Remote Desktop by closing the window,
-   never by Sign out, which stops Call Centre and the bridge.
+   password encrypted. MSAdministrator is a local account: the domain must be `OPENDENTAL`. With
+   any other domain the sign-in fails silently and Windows resets `AutoAdminLogon` to 0, so the
+   bridge stays down after every restart. Lock the screen when done; leave Remote Desktop by
+   closing the window, never by Sign out, which stops Call Centre and the bridge.
+3. Stop Windows Update restarting the server at will, and restart it weekly instead, so a failed
+   automatic sign-in shows up at a known time:
+   `Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' NoAutoRebootWithLoggedOnUsers 1 -Type DWord`
+   (not `New-Item -Force`, which empties the existing key), and a SYSTEM scheduled task
+   "Weekly maintenance reboot" running `shutdown.exe /r /t 60` on Sundays at 03:00.
 
 On the bridge's first start, Call Centre asks on the console whether to grant SMSBridge access. The window can be hidden (Call Centre is off the taskbar), and until someone ticks "remember answer" and clicks Grant, `phone-status` stays at `Call Centre: Connecting`. The grant is stored as `ServiceClients` in MSAdministrator's Call Centre `user.config`, encrypted per machine, so it cannot be copied from another PC.
 
