@@ -64,6 +64,8 @@ The usual cause is Call Centre half-reconnecting after a network blip. It keeps 
 
 After 4 sending hours (`QueueSettings:GiveUpAfterSendingHours`) the bridge gives up and logs `SendGaveUp`. The bridge marks each Principle message `sent` or `failed` in Principle, and `GET /smsgateway/failed-sms` (with `X-API-Key`) lists the given-up texts until a later text to the same number goes out. dental_practice_admin shows that list to staff, who phone the patient.
 
+Principle offers each text to the bridge once, by webhook, so to catch texts created while it was down, the bridge reads, a minute after startup and every 30 minutes after, the texts of every patient with an appointment from 7 days ago to 30 days ahead, and sends any pending text it hasn't seen (`PrincipleMissedSmsQueued`). Principle has no practice-wide list of texts, so a text to a patient with no appointment in that window, such as a recall, is not caught. A missed text found more than 12 hours after Principle created it (`Principle:MissedSmsMaxAgeHours`) isn't sent, since a late reminder is worse than none; it is marked `failed` in Principle and listed by `failed-sms` (`PrincipleMissedSmsTooOld`).
+
 ## SMS warning on reception
 
 Principle doesn't report texts that fail to go out, and the bridge can't report its own crash. So a scheduled task on reception, separate from the bridge, runs `check-sms.ps1` every 5 minutes against the bridge on the server. If `phone-status` answers anything but `"up": true`, it shows reception a warning box. That covers the phone being off or disconnected, Call Centre being closed, the bridge being stopped, crashed or hung, and the server being unreachable. The box asks staff to restart the phone, then ring Corrin.

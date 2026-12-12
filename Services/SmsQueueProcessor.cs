@@ -141,6 +141,11 @@ namespace SMS_Bridge.Services
                 details: $"SMS queued for {record.PatientPhoneNumber}");
         }
 
+        // The record must already be in the store as Failed and not yet reported; the report pass
+        // marks it failed in Principle.
+        public void ReportPrincipleFailed(PrincipleOutboundSmsMapRecord record) =>
+            AddJob(new SmsBridgeId(Guid.Parse(record.SmsBridgeId)), JobFor(record));
+
         private void AddJob(SmsBridgeId smsBridgeId, Job job) => _incoming.Enqueue((smsBridgeId, job));
 
         private static Job JobFor(PrincipleOutboundSmsMapRecord record) => new()

@@ -259,7 +259,7 @@ public class SmsQueueRetryTests : IDisposable
     {
         Directory.CreateDirectory(_storeDir);
         await File.WriteAllTextAsync(Path.Combine(_storeDir, $"{Environment.MachineName}_principle_sms_map.json"),
-            """[{"PrincipleMessageId":"old","SmsBridgeId":"ec0e57ae-d707-45c7-8ff1-230556eecabc","PatientPhoneNumber":"+6421000001","PatientId":"p1","PracticeId":"pr1","Body":"Hello","ReceivedAt":"2026-11-10T12:16:38.6474878+13:00"}]""");
+            $$"""[{"PrincipleMessageId":"old","SmsBridgeId":"ec0e57ae-d707-45c7-8ff1-230556eecabc","PatientPhoneNumber":"+6421000001","PatientId":"p1","PracticeId":"pr1","Body":"Hello","ReceivedAt":"{{DateTimeOffset.Now.AddDays(-1):O}}"}]""");
 
         var queue = NewQueue();
         await queue.ProcessAsync();
