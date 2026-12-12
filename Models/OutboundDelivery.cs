@@ -16,7 +16,8 @@ namespace SMS_Bridge.Models
         DateTimeOffset? FinishedAt = null,
         string? LastError = null,
         bool PrincipleReported = false,
-        DateTimeOffset? SentAt = null
+        DateTimeOffset? SentAt = null,
+        int GatewayAttempt = 0
     );
 
     public record FailedSms(

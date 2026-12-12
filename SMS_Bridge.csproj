@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk.Web">
+﻿<Project Sdk="Microsoft.NET.Sdk.Web">
 
   <PropertyGroup>
     <TargetFramework>net8.0-windows</TargetFramework>
@@ -7,10 +7,7 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <PublishAot>False</PublishAot>
     <OutputType>Exe</OutputType>
-    <!-- Production runs windowless: a console window that someone clicks into QuickEdit "Select"
-         blocks every Console.WriteLine, and with it every thread that logs. Without a console
-         .NET routes Console output to a null stream. It can't be a Windows service instead:
-         the JustRemotePhone SDK needs MSAdministrator's desktop session (PRODUCTION.md). -->
+
     <OutputType Condition="'$(Configuration)' == 'Release'">WinExe</OutputType>
     <PlatformTarget>x64</PlatformTarget>
     <PublishTrimmed>False</PublishTrimmed>
@@ -39,6 +36,7 @@
   <ItemGroup>
     <Compile Remove="SMS_Bridge.Tests/**" />
     <Content Remove="SMS_Bridge.Tests/**" />
+    <Content Remove="smsgate.json;install-settings.json" />
     <None Remove="SMS_Bridge.Tests/**" />
   </ItemGroup>
 
@@ -47,13 +45,6 @@
     <None Update="Scripts\check-sms.ps1" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
-  <!-- JustRemotePhone's SDK: built against, never shipped. At run time Program.cs loads it from
-       Call Centre's own install, so releases don't redistribute it. -->
-  <ItemGroup>
-    <Reference Include="RemotePhoneService">
-      <HintPath>C:\Program Files (x86)\JustPhone\CallCenter\SDK\bin\RemotePhoneService.dll</HintPath>
-      <Private>False</Private>
-    </Reference>
-  </ItemGroup>
+  <ItemGroup><PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="9.0.0" /></ItemGroup>
 
 </Project>

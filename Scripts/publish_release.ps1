@@ -1,7 +1,5 @@
 # Builds master and publishes it as the GitHub release that install_bridge.ps1 installs:
 #   powershell -ExecutionPolicy Bypass -File Scripts\publish_release.ps1
-# Runs where JustRemotePhone Call Centre is installed: the bridge compiles against its SDK, which
-# the release leaves out. Builds from a fresh clone, so local files can't end up in the release.
 $ErrorActionPreference = 'Stop'
 function Run { $ErrorActionPreference = 'Continue'; & $args[0] @($args | Select-Object -Skip 1); if ($LASTEXITCODE) { throw "failed (exit $LASTEXITCODE): $args" } }
 $src = Join-Path $env:TEMP 'SMS_Bridge-release'

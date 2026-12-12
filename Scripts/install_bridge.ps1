@@ -1,16 +1,13 @@
 # Installs or upgrades the SMS bridge on the server, in an elevated PowerShell as MSAdministrator:
 #   Invoke-WebRequest https://raw.githubusercontent.com/corrin/SMS_Bridge/master/Scripts/install_bridge.ps1 -OutFile $env:TEMP\install_bridge.ps1; Set-ExecutionPolicy Bypass -Scope Process -Force; & $env:TEMP\install_bridge.ps1
-# Installs the latest GitHub release, or -Tag <release> (for example to roll back). Safe to re-run,
-# including after a failure; it stops at the first error. Call Centre must be installed first.
+# Use -Tag to pin an SMS Gateway release.
+# See PRODUCTION.md for phone setup and rollback.
 param([string]$Tag)
 $ErrorActionPreference = 'Stop'
-$root = 'C:\Program Files\SMS_Bridge'
+$root = 'C:\Program Files\SMS_Bridge_Service'
 $data = 'C:\ProgramData\SMS_Bridge'
 $settings = "$data\install-settings.json"
-# The bridge drives Call Centre's desktop, so both run in this account's automatic sign-in.
-$user = "$env:COMPUTERNAME\MSAdministrator"
-$sdk = 'C:\Program Files (x86)\JustPhone\CallCenter\SDK\bin\RemotePhoneService.dll'
-if (-not (Test-Path $sdk)) { throw "Install JustRemotePhone Call Centre first ($sdk is missing)." }
+$gatewayFile = Join-Path $data 'smsgate.json'
 # Principle reaches the bridge through the admin app's Caddy, which serves the sites in this folder.
 $sites = 'C:\ProgramData\Caddy\sites'
 if (-not (Test-Path $sites)) { throw "Install the admin app first (dental_practice_admin, scripts\install_server.ps1): its Caddy serves the bridge's address." }
@@ -27,9 +24,17 @@ if (-not (Test-Path $settings)) {
         Hosting = @{ ListenUrl = 'http://localhost:5170;http://192.168.192.30:5170' }
     } | ConvertTo-Json | Set-Content $settings -Encoding UTF8
 }
-# The task runs with a standard user token, which the Administrators group doesn't cover.
-icacls $data /grant "$($user):(OI)(CI)M" | Out-Null
-icacls $settings /inheritance:r /grant:r 'SYSTEM:F' 'Administrators:F' "$($user):R" | Out-Null
+if (-not (Test-Path $gatewayFile)) { throw 'Configure smsgate.json as described in PRODUCTION.md first.' }
+$gatewaySettings = Get-Content $gatewayFile -Raw | ConvertFrom-Json
+if ($gatewaySettings.SmsSettings.Provider -ne 'SmsGate') { throw 'Set SmsSettings.Provider to SmsGate in smsgate.json.' }
+$gateway = $gatewaySettings.Providers.SmsGate
+if (-not ($gateway.Url -and $gateway.Username -and $gateway.Password -and $gateway.SigningKey)) { throw 'Incomplete gateway settings.' }
+$credentials = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$($gateway.Username):$($gateway.Password)"))
+$hooks = Invoke-RestMethod -Uri ($gateway.Url.TrimEnd('/') + '/webhooks') -Headers @{ Authorization = "Basic $credentials" } -TimeoutSec 10 -MaximumRedirection 0
+$incoming = @($hooks | Where-Object { $_.event -eq 'sms:received' })
+if ($incoming.Count -ne 1 -or $incoming[0].url -cne 'https://office.massey-smiles.co.nz/smsgateway/webhooks/smsgate') {
+    throw 'Register exactly one local sms:received webhook as described in PRODUCTION.md.'
+}
 $key = (Get-Content $settings -Raw | ConvertFrom-Json).BRIDGE_API_KEY
 
 # The release
@@ -43,24 +48,41 @@ if (Test-Path $staged) { Remove-Item -Recurse -Force $staged }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::ExtractToDirectory($zip, $staged)
 if (-not (Test-Path "$staged\SMS_Bridge.exe")) { throw "The release has no SMS_Bridge.exe; the running bridge is untouched." }
-# Disabled while files are swapped, or its restart-on-failure starts the bridge mid-copy;
-# Register-ScheduledTask below re-enables it.
-Disable-ScheduledTask -TaskName 'SMS bridge' -ErrorAction SilentlyContinue | Out-Null
-Stop-ScheduledTask -TaskName 'SMS bridge' -ErrorAction SilentlyContinue
-Get-Process SMS_Bridge -ErrorAction SilentlyContinue | ForEach-Object { $_ | Stop-Process -Force; $_.WaitForExit() }
-# Emptied rather than deleted: Call Centre, started by the bridge, keeps this folder as its working
-# directory, so the folder itself stays open after the bridge stops.
+if ((Get-Content "$staged\appsettings.json" -Raw | ConvertFrom-Json).SmsSettings.Provider -ne 'SmsGate') { throw 'Select an SMS Gateway release.' }
+$service = Get-Service SMS_Bridge -ErrorAction SilentlyContinue
+$legacy = Get-ScheduledTask -TaskName 'SMS bridge' -ErrorAction SilentlyContinue
+if ($service -and $service.Status -ne 'Stopped') { Stop-Service SMS_Bridge }
+if ($legacy) {
+    Disable-ScheduledTask -TaskName 'SMS bridge' | Out-Null
+    Stop-ScheduledTask -TaskName 'SMS bridge'
+    Start-Sleep -Seconds 3
+}
+if (Get-Process SMS_Bridge -ErrorAction SilentlyContinue) { throw 'Another bridge is still running.' }
+$map = "$data\msg_guids\${env:COMPUTERNAME}_principle_sms_map.json"
+if ((-not $service -or $service.StartType -eq "Disabled") -and (Test-Path $map)) {
+    $records = Get-Content $map -Raw | ConvertFrom-Json
+    if ($records | Where-Object { $_.Delivery -and $_.Delivery.Status -in 0,1,'Pending','AwaitingResult' }) {
+        throw 'Pending or unconfirmed messages. Follow rollback in PRODUCTION.md to drain the old queue.'
+    }
+}
+icacls $data /grant '*S-1-5-19:(OI)(CI)M' | Out-Null
+if ($LASTEXITCODE) { throw 'Cannot grant service access to bridge data.' }
+foreach ($file in $settings,$gatewayFile) {
+    icacls $file /inheritance:r /grant:r 'SYSTEM:F' 'Administrators:F' '*S-1-5-19:R' | Out-Null
+    if ($LASTEXITCODE) { throw "Cannot secure $file" }
+}
 New-Item -ItemType Directory -Force $root | Out-Null
 Get-ChildItem $root -Force | Remove-Item -Recurse -Force
 Copy-Item "$staged\*" $root -Recurse -Force
 Remove-Item -Recurse -Force $staged, $zip
 
-# Starts at each sign-in, comes back if it stops, and admits reception's SMS warning check only.
-$action = New-ScheduledTaskAction -Execute "$root\SMS_Bridge.exe" -WorkingDirectory $root
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
-$principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive
-$options = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-Register-ScheduledTask -TaskName 'SMS bridge' -Action $action -Trigger $trigger -Principal $principal -Settings $options -Force | Out-Null
+if (-not $service) {
+    New-Service -Name SMS_Bridge -BinaryPathName ('"' + $root + '\SMS_Bridge.exe"') -StartupType Manual | Out-Null
+}
+sc.exe config SMS_Bridge obj= 'NT AUTHORITY\LocalService' start= auto | Out-Null
+if ($LASTEXITCODE) { throw 'Service configuration failed' }
+sc.exe failure SMS_Bridge reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
+if ($LASTEXITCODE) { throw 'Service recovery configuration failed' }
 if (-not (Get-NetFirewallRule -DisplayName 'SMS bridge from reception' -ErrorAction SilentlyContinue)) { New-NetFirewallRule -DisplayName 'SMS bridge from reception' -Direction Inbound -Protocol TCP -LocalPort 5170 -RemoteAddress 192.168.192.125 -Action Allow -Profile Any | Out-Null }
 
 # HTTPS for office.massey-smiles.co.nz, the address Principle's webhook is registered against.
@@ -94,16 +116,11 @@ if (-not (Test-Path $sitePath) -or (Get-Content $sitePath -Raw).Trim() -ne $site
     Restart-Service caddy
 }
 
-# An interactive task runs only while its user is signed in.
-# With nobody signed in there is no explorer, and Get-Process throws under 'Stop'.
-if (-not (Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue | Where-Object UserName -eq $user)) {
-    Write-Host "Installed $($release.tag_name); it starts when MSAdministrator signs in." -ForegroundColor Yellow
-    return
-}
-Start-ScheduledTask -TaskName 'SMS bridge'
+Start-Service SMS_Bridge
 $status = $null; $deadline = (Get-Date).AddMinutes(1)
 while (-not $status -and (Get-Date) -lt $deadline) { Start-Sleep 3; try { $status = Invoke-RestMethod http://localhost:5170/smsgateway/gateway-status -Headers @{ 'X-API-Key' = $key } } catch { } }
 if (-not $status) { throw "The bridge didn't answer; see $data\od_logs" }
 $phone = Invoke-RestMethod http://localhost:5170/smsgateway/phone-status -Headers @{ 'X-API-Key' = $key }
 Write-Host "$status`nPhone: $($phone.detail)" -ForegroundColor $(if ($phone.up) { 'Green' } else { 'Yellow' })
+if (-not $phone.up) { throw 'Check the phone before resuming reminders.' }
 Write-Host "Done: $($release.tag_name)." -ForegroundColor Green

@@ -15,22 +15,9 @@ using System.Net;
 using System.Linq;
 using System.Text.Json.Serialization;
 
-// TODO: Enhancement.
-// On QUIT: Log all received messages in the dictionary
-// And reload that dictionary on dictionary on startup
-
-// JustRemotePhone's SDK isn't shipped with the bridge (see the csproj); Call Centre installs it.
-const string JustRemotePhoneSdk = @"C:\Program Files (x86)\JustPhone\CallCenter\SDK\bin";
-System.Runtime.Loader.AssemblyLoadContext.Default.Resolving += (context, name) =>
-{
-    if (name.Name != "RemotePhoneService") return null;
-    var path = Path.Combine(JustRemotePhoneSdk, "RemotePhoneService.dll");
-    if (!File.Exists(path))
-        throw new FileNotFoundException($"Install JustRemotePhone Call Centre: {path} is missing.");
-    return context.LoadFromAssemblyPath(path);
-};
-
+Directory.SetCurrentDirectory(AppContext.BaseDirectory);
 var builder = WebApplication.CreateSlimBuilder(args);
+builder.Services.AddWindowsService(options => options.ServiceName = "SMS_Bridge");
 
 builder.Services.ConfigureHttpJsonOptions(opts =>
     opts.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase
@@ -68,6 +55,7 @@ try
     configuration.AddJsonFile(Path.Combine(AppData.BasePath, "install-settings.json"), optional: false, reloadOnChange: true);
 
     ValidateConfigMerge();
+    configuration.AddJsonFile(Path.Combine(AppData.BasePath, "smsgate.json"), optional: true, reloadOnChange: false);
 
     // Caddy runs on the same machine and proxies to localhost:5170, so the default listens on
     // loopback only; Kestrel binds "localhost" to both 127.0.0.1 and ::1. A proxy on another machine needs this set to the LAN address, with the
@@ -135,7 +123,7 @@ try
             // We already parsed the provider type earlier, use it here
             ISmsProvider provider = configuredProviderType switch
             {
-                SmsProviderType.JustRemotePhone => new JustRemotePhoneSmsProvider(smsReceivedHandler, services.GetRequiredService<TimeProvider>()),
+                SmsProviderType.SmsGate => new SmsGateSmsProvider(httpClient, fileConfiguration, smsReceivedHandler),
                 SmsProviderType.Diafaan => new DiafaanSmsProvider(httpClient, configuration, smsReceivedHandler),
                 SmsProviderType.ETxt => CreateETxtProvider(configuration, fileConfiguration, httpClient, smsReceivedHandler),
                 _ => throw new InvalidOperationException($"Unsupported SMS provider: {smsProvider}") // This case should not be reached if parsing is successful
@@ -155,10 +143,6 @@ try
     builder.Services.AddSingleton(TimeProvider.System);
     builder.Services.AddSingleton<SmsQueueService>();
     builder.Services.AddSingleton<PrincipleMissedSmsSweep>();
-    builder.Services.AddSingleton(services => CallCentreWatchdog.For(
-        (JustRemotePhoneSmsProvider)services.GetRequiredService<ISmsProvider>(),
-        services.GetRequiredService<SmsQueueService>(),
-        services.GetRequiredService<TimeProvider>()));
     builder.Services.AddApiKeyAuthentication(apiKey, configuredProviderType);
 
     var app = builder.Build();
@@ -173,15 +157,6 @@ try
     {
         // No Principle texts to miss
     }
-    if (configuredProviderType == SmsProviderType.JustRemotePhone)
-    {
-        app.Services.GetRequiredService<CallCentreWatchdog>(); // Starts watching Call Centre's connections to the phone
-    }
-    else
-    {
-        // Other providers have no Call Centre to watch
-    }
-
     var smsGatewayApi = app.MapGroup("/smsgateway");
 
     // Endpoint for sending SMS messages
@@ -247,7 +222,7 @@ try
     smsGatewayApi.MapGet("/sms-status/{smsBridgeId:guid}", 
     async (Guid smsBridgeId, ISmsProvider smsProvider) =>
     {
-        if (smsProvider is not JustRemotePhoneSmsProvider provider)
+        if (smsProvider is not SmsGateSmsProvider provider)
             return Results.BadRequest("Unsupported SMS provider");
         else
         {
@@ -269,7 +244,7 @@ try
     {
         try
         {
-            if (smsProvider is not JustRemotePhoneSmsProvider provider)
+            if (smsProvider is not SmsGateSmsProvider provider)
                 return Results.BadRequest("Unsupported SMS provider");
             else
             {
@@ -306,14 +281,14 @@ try
     {
         SmsProviderType CurrentSMSProvider = smsProvider switch
         {
-            JustRemotePhoneSmsProvider => SmsProviderType.JustRemotePhone,
+            SmsGateSmsProvider => SmsProviderType.SmsGate,
             ETxtSmsProvider => SmsProviderType.ETxt,
             DiafaanSmsProvider => SmsProviderType.Diafaan,
             _ => SmsProviderType.BuggyCodeNeedsFixing // Fallback for unsupported providers
         };
         try
         {
-            if (smsProvider is not JustRemotePhoneSmsProvider provider)
+            if (smsProvider is not SmsGateSmsProvider provider)
             {
                 return Results.BadRequest("Unsupported SMS provider");
             }
@@ -357,7 +332,7 @@ try
         }
         var smsBridgeId = new SmsBridgeId(smsBridgeIdGuid);
 
-        if (smsProvider is not JustRemotePhoneSmsProvider provider)
+        if (smsProvider is not SmsGateSmsProvider provider)
         {
             return Results.BadRequest("Unsupported SMS provider");
         }
@@ -383,14 +358,10 @@ try
         return Results.Ok($"Gateway is up and running. Build: {buildVersion}");
     });
 
-    if (configuredProviderType == SmsProviderType.JustRemotePhone)
+    if (configuredProviderType == SmsProviderType.SmsGate)
     {
-        smsGatewayApi.MapGet("/phone-status", (ISmsProvider smsProvider, BridgeHealth health, SmsQueueService queue, CallCentreWatchdog watchdog) =>
-            Results.Ok(watchdog.WithRestarts(queue.WithSends(health.WithPhone(((JustRemotePhoneSmsProvider)smsProvider).GetPhoneStatus())))));
-    }
-    else
-    {
-        // Other providers have no phone link to report
+        smsGatewayApi.MapGet("/phone-status", async (ISmsProvider provider, BridgeHealth health, SmsQueueService queue) =>
+            Results.Ok(queue.WithSends(health.WithPhone(await ((SmsGateSmsProvider)provider).PhoneStatusAsync()))));
     }
 
     // Principle texts the bridge gave up on, until a later text to the same number goes out.
@@ -423,7 +394,12 @@ try
 
     // Webhooks authenticate per-provider (HMAC or callback key) instead of X-API-Key.
     var webhooksApi = app.MapGroup("/smsgateway/webhooks").AllowAnonymous();
-    Webhooks.RegisterWebhookEndpoints(webhooksApi, builder.Configuration);
+    if (configuredProviderType == SmsProviderType.SmsGate)
+        webhooksApi.MapPost("/smsgate", (HttpRequest request, ISmsProvider provider) =>
+            ((SmsGateSmsProvider)provider).ReceiveAsync(request))
+            .WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(65536));
+    else
+        Webhooks.RegisterWebhookEndpoints(webhooksApi, builder.Configuration);
 
     webhooksApi.MapPost("/principle", async (HttpRequest request, PrincipleWebhookService principleWebhook) =>
     {

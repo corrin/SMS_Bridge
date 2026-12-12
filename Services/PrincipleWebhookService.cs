@@ -38,7 +38,7 @@ namespace SMS_Bridge.Services
             if (!_principleApi.Enabled)
             {
                 Logger.LogWarning(
-                    provider: SmsProviderType.JustRemotePhone,
+                    provider: SmsProviderType.SmsGate,
                     eventType: "PrincipleWebhook",
                     details: "Principle webhook received but Principle integration is disabled"
                 );
@@ -50,7 +50,7 @@ namespace SMS_Bridge.Services
             }
 
             Logger.LogInfo(
-                provider: SmsProviderType.JustRemotePhone,
+                provider: SmsProviderType.SmsGate,
                 eventType: "PrincipleWebhook",
                 details: $"Principle webhook received from {request.HttpContext.Connection.RemoteIpAddress}"
             );
@@ -58,7 +58,7 @@ namespace SMS_Bridge.Services
             var body = await ReadBodyAsync(request);
 
             Logger.LogInfo(
-                provider: SmsProviderType.JustRemotePhone,
+                provider: SmsProviderType.SmsGate,
                 eventType: "PrincipleWebhookPayload",
                 details: $"Raw webhook body: {body}"
             );
@@ -67,7 +67,7 @@ namespace SMS_Bridge.Services
             if (string.IsNullOrWhiteSpace(secret))
             {
                 Logger.LogError(
-                    provider: SmsProviderType.JustRemotePhone,
+                    provider: SmsProviderType.SmsGate,
                     eventType: "Configuration",
                     details: "Principle webhook secret is not configured but Principle is enabled"
                 );
@@ -86,7 +86,7 @@ namespace SMS_Bridge.Services
                 !request.Headers.TryGetValue(TimestampHeader, out var timestamp))
             {
                 Logger.LogWarning(
-                    provider: SmsProviderType.JustRemotePhone,
+                    provider: SmsProviderType.SmsGate,
                     eventType: "PrincipleWebhook",
                     details: $"Principle webhook rejected: missing X-Principle-Signature or X-Principle-Timestamp header from {request.HttpContext.Connection.RemoteIpAddress}"
                 );
@@ -100,7 +100,7 @@ namespace SMS_Bridge.Services
             if (!VerifySignature(secret, timestamp.ToString(), body, signature.ToString()))
             {
                 Logger.LogWarning(
-                    provider: SmsProviderType.JustRemotePhone,
+                    provider: SmsProviderType.SmsGate,
                     eventType: "PrincipleWebhook",
                     details: $"Principle webhook rejected: invalid signature from {request.HttpContext.Connection.RemoteIpAddress}"
                 );
@@ -119,7 +119,7 @@ namespace SMS_Bridge.Services
             catch (JsonException)
             {
                 Logger.LogWarning(
-                    provider: SmsProviderType.JustRemotePhone,
+                    provider: SmsProviderType.SmsGate,
                     eventType: "PrincipleWebhook",
                     details: $"Principle webhook rejected: invalid JSON body from {request.HttpContext.Connection.RemoteIpAddress}"
                 );
@@ -129,7 +129,7 @@ namespace SMS_Bridge.Services
             if (payload?.Data == null)
             {
                 Logger.LogWarning(
-                    provider: SmsProviderType.JustRemotePhone,
+                    provider: SmsProviderType.SmsGate,
                     eventType: "PrincipleWebhook",
                     details: $"Principle webhook rejected: null payload data from {request.HttpContext.Connection.RemoteIpAddress}"
                 );
@@ -146,7 +146,7 @@ namespace SMS_Bridge.Services
             if (!string.Equals(payload.EventType, "message.created", StringComparison.OrdinalIgnoreCase))
             {
                 Logger.LogInfo(
-                    provider: SmsProviderType.JustRemotePhone,
+                    provider: SmsProviderType.SmsGate,
                     eventType: "PrincipleWebhook",
                     details: $"Principle webhook skipped: eventType is '{payload.EventType}' (only 'message.created' is processed)"
                 );
@@ -164,7 +164,7 @@ namespace SMS_Bridge.Services
                 string.IsNullOrWhiteSpace(data.PracticeId))
             {
                 Logger.LogWarning(
-                    provider: SmsProviderType.JustRemotePhone,
+                    provider: SmsProviderType.SmsGate,
                     eventType: "PrincipleWebhook",
                     details: $"Principle webhook rejected: missing required fields (id={data.Id}, phone={data.PatientPhoneNumber}, body={(data.Body != null ? "present" : "missing")}, practiceId={data.PracticeId})"
                 );
@@ -196,7 +196,7 @@ namespace SMS_Bridge.Services
                 if (!claimed)
                 {
                     Logger.LogInfo(
-                        provider: SmsProviderType.JustRemotePhone,
+                        provider: SmsProviderType.SmsGate,
                         eventType: "PrincipleWebhook",
                         details: $"Principle webhook duplicate: message id {data.Id} already processed"
                     );
@@ -210,7 +210,7 @@ namespace SMS_Bridge.Services
                 _smsQueue.QueuePrinciple(record);
 
                 Logger.LogInfo(
-                    provider: SmsProviderType.JustRemotePhone,
+                    provider: SmsProviderType.SmsGate,
                     eventType: "PrincipleOutboundSmsQueued",
                     SMSBridgeID: smsBridgeId,
                     details: $"Queued Principle outbound SMS {data.Id} to {data.PatientPhoneNumber}"
@@ -221,7 +221,7 @@ namespace SMS_Bridge.Services
             else
             {
                 Logger.LogInfo(
-                    provider: SmsProviderType.JustRemotePhone,
+                    provider: SmsProviderType.SmsGate,
                     eventType: "PrincipleWebhook",
                     details: $"Principle webhook skipped: direction is '{data.Direction}' (only 'outbound' is processed)"
                 );

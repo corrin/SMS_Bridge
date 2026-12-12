@@ -102,7 +102,6 @@ namespace SMS_Bridge.SmsProviders
 
         public Task<SmsStatus> GetMessageStatus(SmsBridgeId smsBridgeId)
         {
-            // Mirror JustRemotePhone behavior: no status-by-list, only per-message GET
             // Use the GetProviderMessageID method to get the provider message ID
             var providerMessageId = GetProviderMessageID(smsBridgeId);
             return GetStatusProviderID(providerMessageId, smsBridgeId);

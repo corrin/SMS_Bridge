@@ -61,7 +61,7 @@ namespace SMS_Bridge.Services
             catch (Exception ex)
             {
                 Logger.LogError(
-                    provider: SmsProviderType.JustRemotePhone,
+                    provider: SmsProviderType.SmsGate,
                     eventType: "PrincipleMissedSmsSweepFailed",
                     details: $"Missed Principle text sweep failed: {ex}");
             }
@@ -89,7 +89,7 @@ namespace SMS_Bridge.Services
                 {
                     unreadable++;
                     Logger.LogWarning(
-                        provider: SmsProviderType.JustRemotePhone,
+                        provider: SmsProviderType.SmsGate,
                         eventType: "PrincipleMissedSmsSweep",
                         details: $"Couldn't list appointments for practice {practiceId}, skipping it: {ex.Message}");
                 }
@@ -116,14 +116,14 @@ namespace SMS_Bridge.Services
                 {
                     unreadable++;
                     Logger.LogWarning(
-                        provider: SmsProviderType.JustRemotePhone,
+                        provider: SmsProviderType.SmsGate,
                         eventType: "PrincipleMissedSmsSweep",
                         details: $"Couldn't check texts for patient {patientId}, skipping them: {ex.Message}");
                 }
             }
 
             Logger.LogInfo(
-                provider: SmsProviderType.JustRemotePhone,
+                provider: SmsProviderType.SmsGate,
                 eventType: "PrincipleMissedSmsSweep",
                 details: $"Checked {patientIds.Count} patients' texts: {queued} missed text(s) queued, {gaveUp} given up as too old, {unreadable} practice(s) or patient(s) unreadable");
         }
@@ -147,7 +147,7 @@ namespace SMS_Bridge.Services
                 || string.IsNullOrWhiteSpace(message.PracticeId))
             {
                 Logger.LogWarning(
-                    provider: SmsProviderType.JustRemotePhone,
+                    provider: SmsProviderType.SmsGate,
                     eventType: "PrincipleMissedSmsSweep",
                     details: $"Pending Principle message {message.Id} is missing required fields (phone={message.PatientPhoneNumber}, body={(message.Body != null ? "present" : "missing")}, practiceId={message.PracticeId})");
                 return null;
@@ -189,7 +189,7 @@ namespace SMS_Bridge.Services
             {
                 _queue.ReportPrincipleFailed(record);
                 Logger.LogError(
-                    provider: SmsProviderType.JustRemotePhone,
+                    provider: SmsProviderType.SmsGate,
                     eventType: "PrincipleMissedSmsTooOld",
                     SMSBridgeID: smsBridgeId,
                     details: $"Gave up on missed Principle message {message.Id} to {message.PatientPhoneNumber} (patient {record.PatientId}): {reason}");
@@ -199,7 +199,7 @@ namespace SMS_Bridge.Services
             {
                 _queue.QueuePrinciple(record);
                 Logger.LogInfo(
-                    provider: SmsProviderType.JustRemotePhone,
+                    provider: SmsProviderType.SmsGate,
                     eventType: "PrincipleMissedSmsQueued",
                     SMSBridgeID: smsBridgeId,
                     details: $"Queued missed Principle message {message.Id} to {message.PatientPhoneNumber}, created {SendWindow.PracticeTime(message.CreatedAt):yyyy-MM-dd HH:mm}");

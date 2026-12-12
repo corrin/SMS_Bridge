@@ -15,7 +15,7 @@ public class LoggerConcurrencyTests
         const int count = 200;
 
         Parallel.For(0, count, new ParallelOptions { MaxDegreeOfParallelism = 16 }, i =>
-            Logger.LogInfo(SmsProviderType.JustRemotePhone, "LoggerConcurrencyTest", $"{marker} {i}"));
+            Logger.LogInfo(SmsProviderType.SmsGate, "LoggerConcurrencyTest", $"{marker} {i}"));
 
         var logFile = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),

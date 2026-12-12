@@ -76,7 +76,7 @@ namespace SMS_Bridge.Services
         {
             var mapped = await _store.FindByPhoneNumberAsync(fromNumber);
             Logger.LogInfo(
-                provider: SmsProviderType.JustRemotePhone,
+                provider: SmsProviderType.SmsGate,
                 eventType: "PrincipleInboundResolve",
                 details: $"Store lookup for {fromNumber}: found={mapped != null}, practiceId={mapped?.PracticeId}, patientId={mapped?.PatientId}"
             );
@@ -95,7 +95,7 @@ namespace SMS_Bridge.Services
                 : _principleApi.PracticeIds;
 
             Logger.LogInfo(
-                provider: SmsProviderType.JustRemotePhone,
+                provider: SmsProviderType.SmsGate,
                 eventType: "PrincipleInboundResolve",
                 details: $"Searching Principle API for {fromNumber} in practices: [{string.Join(", ", practiceIds)}]"
             );
@@ -104,7 +104,7 @@ namespace SMS_Bridge.Services
             {
                 var matches = await _principleApi.SearchPatientsByPhoneAsync(practiceId, fromNumber);
                 Logger.LogInfo(
-                    provider: SmsProviderType.JustRemotePhone,
+                    provider: SmsProviderType.SmsGate,
                     eventType: "PrincipleInboundResolve",
                     details: $"Search practice={practiceId} phone={fromNumber}: {matches.Count} matches"
                 );

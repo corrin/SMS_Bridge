@@ -151,7 +151,7 @@ namespace SMS_Bridge.Services
             {
                 // Distinguishes an empty/expired store from a number-format mismatch
                 Logger.LogInfo(
-                    provider: SmsProviderType.JustRemotePhone,
+                    provider: SmsProviderType.SmsGate,
                     eventType: "PrincipleStoreLookupMiss",
                     details: $"No store match for {phoneNumber} (normalised: {normalised}): store holds {records.Count} records, {records.Count(r => r.ReceivedAt > cutoff)} within TTL"
                 );

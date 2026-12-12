@@ -466,25 +466,6 @@ public class SmsQueueRetryTests : IDisposable
         Assert.Equal(phone, queue.WithSends(phone));
     }
 
-    [Fact]
-    public async Task After_Call_Centre_restarts_texts_it_was_given_are_resent_once_and_sending_resumes()
-    {
-        var (queue, texts) = await QueueTexts(2);
-        await queue.ProcessAsync();
-        _clock.Now += TimeSpan.FromSeconds(31);
-        await queue.ProcessAsync();
-        Assert.NotNull(queue.NotConfirming);
-
-        var restarts = 0;
-        await queue.RestartCallCentreAsync(() => restarts++);
-        await queue.ProcessAsync();
-
-        Assert.Equal(1, restarts);
-
-        Assert.Null(queue.NotConfirming);
-        Assert.Equal(1, (await Delivery(texts[0])).Timeouts);
-        Assert.Equal(IdOf(texts[0]), _provider.Sends[1]);
-    }
 
     [Fact]
     public void Sending_hours_count_only_8am_to_8pm_across_a_daylight_saving_change()
