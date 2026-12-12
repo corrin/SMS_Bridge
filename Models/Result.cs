@@ -50,7 +50,6 @@ namespace SMS_Bridge.Models
         string[] AllowedTestNumbers
     );
 
-    // Scripts/check-sms.ps1 on reception polls this and warns staff when it isn't true.
     public record PhoneStatusResponse(
         bool Up,
         string Detail
