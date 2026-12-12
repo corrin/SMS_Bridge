@@ -2,6 +2,27 @@
 
 OPENDENTAL runs the SMS_Bridge Windows service under LocalService. Caddy accepts HTTPS on office.massey-smiles.co.nz and forwards to localhost port 5170. The handset runs [SMS Gateway for Android](https://docs.sms-gate.app/installation/) in local server mode. No Windows sign-in is required.
 
+## After a restart
+
+The Windows service starts automatically. Leave the desktop task disabled in gateway mode. On the phone, unlock once after a reboot and check Wi-Fi and mobile service. SMSGate uses Android's normal boot event, which can wait for the first unlock. Keep the PIN and screen lock. Confirm that the local service starts by itself, a fresh signed ping reaches the bridge and the next hourly SMS arrives. Check the handset inbox for replies around any outage.
+
+Check **Text check** in Dental Practice Admin. A failed check calls for checking both directions and the sending phone's automation. A passing check does not prove a patient received a text or that a reply reached Principle.
+
+## Emergency return to Call Centre
+
+1. Pause reminders. Let current sends finish. Resolve uncertain sends against the phone before switching and keep the live message store in place. Pause the hourly test sender while using the desktop bridge.
+2. On the handset open **Remote Phone** and turn on **Service status**. Leave the pairing intact. Enable **Autostart** if staying on Call Centre. Keep SMSGate reachable until the switch removes its webhooks.
+3. Sign in as MSAdministrator. The desktop bridge launches Call Centre through its SDK. In elevated Windows PowerShell run the following.
+
+```powershell
+Set-Location 'C:\Program Files\SMS_Bridge_Switch'
+.\Switch-Sms.ps1 CallCentre
+```
+
+4. Verify the connected phone status and a controlled round trip. Stop SMSGate and turn off its Start on boot. If webhook removal failed, check the handset for outstanding deliveries and remove the two bridge webhooks before reactivation. Reconcile replies across the switch. Both modes need a working handset.
+
+The disabled desktop task and desktop installation are the fast recovery path. The admin-only `CallCentre-38e8f85` folder beside the switch contains a verified copy of the binaries, a SHA-256 manifest, the task XML and the old login entry. Use these only if the working installation is damaged. Keep current live configuration, queue and deduplication files. Restoring stale queue files risks duplicate texts.
+
 ## Switch between the two installations
 
 On OPENDENTAL keep [Switch-Sms.ps1](Scripts/Switch-Sms.ps1) in an administrator-controlled directory. Run from that directory in elevated Windows PowerShell. For the desktop option sign in as MSAdministrator and keep Call Centre paired.
@@ -12,14 +33,16 @@ On OPENDENTAL keep [Switch-Sms.ps1](Scripts/Switch-Sms.ps1) in an administrator-
 .\Switch-Sms.ps1 Status
 ```
 
-Run **one** command for the desired mode. The first Gateway run downloads the pinned, checksum-verified Windows build, prompts for the phone URL, username, password and webhook signing key, and saves them in an ACL-restricted file. Subsequent switches reuse both installations. The switch registers or removes the incoming webhook, disables the inactive host and checks phone status. It attempts to restore the previous host on failure when the queue permits.
+Run **one** command for the desired mode. Status reports the active host only. The first Gateway run downloads the pinned, checksum-verified Windows build, prompts for the phone URL, username, password and webhook signing key, and saves them in an ACL-restricted file. Subsequent switches reuse both installations. The switch manages both gateway webhooks, disables the inactive host and checks phone status. It attempts to restore the previous host on failure when the queue permits.
+
+For Gateway, start the local server and enable Start on boot before switching. Once verified, exit Call Centre, leave its independent Windows startup entry disabled, and turn off both Autostart and Service status in Remote Phone. Retain the disabled desktop task and pairing. Resume the hourly sender and verify a fresh heartbeat.
 
 Before switching, pause reminders, let the queue drain and check for unconfirmed messages. The script checks the persisted Principle queue. Direct API sends live in memory and must finish first. Check for replies around the switch and verify a controlled round trip afterwards. If the phone API is offline during rollback, stop the Android gateway and clear its webhook and outstanding retries before reactivation. Do not assume cross-provider deduplication.
 
 ## One-time handset setup
 
 1. Schedule a quiet period. Pause new reminders, drain pending and unconfirmed sends, and check the handset against Principle. Keep the existing desktop install, pairing and scheduled task for rollback. Record the installed build from `/smsgateway/gateway-status` and back up the settings securely.
-2. Install the standard APK. Enable Local Server only, SMS send/receive permissions, automatic startup and unrestricted background activity. Reserve a stable address. Keep the API private. Use an encrypted private link or trusted HTTPS endpoint for the phone API because local Basic authentication alone exposes credentials and patient content over plain HTTP.
+2. Install the standard APK. Enable Local Server only, SMS send/receive permissions and Start on boot. Set SMSGate battery use to Unrestricted, disable automatic permission removal, and keep it out of sleeping and deep sleeping apps. Enable alerts and hide notification content on the lock screen. Reserve the current Wi-Fi MAC address in DHCP. Keep the API private. Version 1.79.6 serves HTTP on port 8080. Wi-Fi encryption alone leaves Basic credentials and SMS content unencrypted on the wired LAN. Prefer a protected link and never forward the phone port to the internet.
 3. Set a strong webhook signing key on the phone and enable automatic time on both hosts. Set [Settings → Ping](https://docs.sms-gate.app/features/ping/) to **300 seconds**. The switch script manages both `sms:received` and `system:ping` at the same callback. Disable RCS on this dedicated SMS handset. Keep the phone local API available for the installer's preflight.
 4. Preserve `C:\ProgramData\SMS_Bridge\install-settings.json` with the existing Principle and bridge keys. The switch script writes the following structure to a separate admin-only `C:\ProgramData\SMS_Bridge\smsgate.json`, replacing the examples with the local server credentials and the same signing key.
 
@@ -63,7 +86,7 @@ The installer leaves the desktop files in place, installs into `C:\Program Files
 [Desktop source and installer at 11257c2](https://github.com/corrin/SMS_Bridge/tree/rollback/call-centre-11257c2). The installed desktop build is the first choice for rollback.
 
 1. Pause reminders. Let queued sends finish. Check SMS Gateway history, the phone's sent folder, received replies and Principle for missed or uncertain messages. A desktop restart can resend an awaiting message. Resolve any uncertain sends before starting the desktop bridge. Leave the current `msg_guids` store in place. Restoring an old snapshot can replay sends.
-2. In elevated PowerShell disable and stop the service if present. Remove the SMS Gateway webhook, stop the phone gateway and disable its autostart. Ensure no gateway messages are still queued on the handset.
+2. In elevated PowerShell disable and stop the service if present. Remove both SMS Gateway webhooks, stop the phone gateway and disable its autostart. Ensure no gateway messages are still queued on the handset.
 
 ```powershell
 if (Get-Service SMS_Bridge -ErrorAction SilentlyContinue) {
@@ -73,7 +96,7 @@ if (Get-Service SMS_Bridge -ErrorAction SilentlyContinue) {
 Get-Process SMS_Bridge -ErrorAction SilentlyContinue
 ```
 
-3. With no bridge process running, sign in as MSAdministrator, reconnect Call Centre and run the following. If the task is missing, use the desktop installer from the rollback branch with the **original desktop release tag**, never the latest release.
+3. With no bridge process running, start Remote Phone on the handset, sign in as MSAdministrator, reconnect Call Centre and run the following. If the task is missing, restore the exported task from the archive or use the desktop installer from the rollback branch with the **original desktop release tag**, never the latest release.
 
 ```powershell
 Enable-ScheduledTask -TaskName 'SMS bridge'
