@@ -39,7 +39,7 @@ Before switching, pause reminders, let the queue drain and check for unconfirmed
 
 ## Heartbeat setup
 
-The switch script's pinned bootstrap build predates heartbeat monitoring. Install a release containing heartbeat support with the matching installer after bootstrapping or when upgrading. The installer adds the ping webhook alongside the existing incoming SMS webhook. Copy the release's warning script to reception.
+The switch script installs a pinned build on first use. The installer adds the ping webhook alongside the existing incoming SMS webhook on service upgrades. Copy the release's warning script to reception. Call Centre operates independently of both heartbeat checks.
 
 On the sending phone, schedule one ordinary SMS containing only `SMS-BRIDGE-HEARTBEAT` to the practice number every hour on the hour from 8am through 7pm daily, New Zealand time. Use one sender at a time so a second automation cannot mask a failure. The bridge accepts the marker from any number, ignoring capitalisation and surrounding whitespace. It never sends a test text or forwards the marker to Principle.
 
