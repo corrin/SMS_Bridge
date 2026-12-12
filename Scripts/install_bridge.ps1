@@ -95,7 +95,8 @@ if (-not (Test-Path $sitePath) -or (Get-Content $sitePath -Raw).Trim() -ne $site
 }
 
 # An interactive task runs only while its user is signed in.
-if (-not (Get-Process explorer -IncludeUserName | Where-Object UserName -eq $user)) {
+# With nobody signed in there is no explorer, and Get-Process throws under 'Stop'.
+if (-not (Get-Process explorer -IncludeUserName -ErrorAction SilentlyContinue | Where-Object UserName -eq $user)) {
     Write-Host "Installed $($release.tag_name); it starts when MSAdministrator signs in." -ForegroundColor Yellow
     return
 }
