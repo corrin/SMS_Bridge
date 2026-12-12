@@ -70,25 +70,25 @@ function Invoke-PhoneHooks($Gateway, $Method, $Suffix = '', $Body = $null) {
     Invoke-RestMethod -Uri $uri -Method $Method -Headers @{Authorization="Basic $auth"} -MaximumRedirection 0 -TimeoutSec 8 -ContentType application/json -Body $Body
 }
 
-function Get-BridgeHook($Gateway) {
+function Get-BridgeHook($Gateway, $EventName = 'sms:received') {
     $hooks = Invoke-PhoneHooks $Gateway GET
-    $incoming = @($hooks | Where-Object { $_.event -eq 'sms:received' })
+    $incoming = @($hooks | Where-Object { $_.event -eq $EventName })
     if ($incoming.Count -gt 1 -or ($incoming.Count -and $incoming[0].url -cne $callback)) {
         throw 'Unexpected SMS webhook configuration. Check the phone.'
     }
     if ($incoming.Count) { return $incoming[0] }
 }
 
-function Set-BridgeHook($Gateway, [bool]$Enabled) {
-    $hook = Get-BridgeHook $Gateway
+function Set-BridgeHook($Gateway, [bool]$Enabled, $EventName) {
+    $hook = Get-BridgeHook $Gateway $EventName
     if ($Enabled -and !$hook) {
-        $body = @{event='sms:received'; url=$callback} | ConvertTo-Json
+        $body = @{event=$EventName; url=$callback} | ConvertTo-Json
         $null = Invoke-PhoneHooks $Gateway POST '' $body
     } elseif (!$Enabled -and $hook) {
         if (!$hook.id) { throw 'Missing webhook ID.' }
         $null = Invoke-PhoneHooks $Gateway DELETE ('/' + [uri]::EscapeDataString($hook.id))
     }
-    if ([bool](Get-BridgeHook $Gateway) -ne $Enabled) { throw 'Phone did not confirm webhook change.' }
+    if ([bool](Get-BridgeHook $Gateway $EventName) -ne $Enabled) { throw "Phone did not confirm $EventName webhook change." }
 }
 
 function Stop-BridgeHosts {
@@ -107,11 +107,15 @@ function Stop-BridgeHosts {
 
 function Start-BridgeMode($Target) {
     if ($Target -eq 'Gateway') {
-        Set-BridgeHook $gateway $true
+        Set-BridgeHook $gateway $true 'system:ping'
+        Set-BridgeHook $gateway $true 'sms:received'
         Set-Service $serviceName -StartupType Automatic
         Start-Service $serviceName
     } else {
-        try { Set-BridgeHook $gateway $false } catch {
+        try {
+            Set-BridgeHook $gateway $false 'sms:received'
+            Set-BridgeHook $gateway $false 'system:ping'
+        } catch {
             Write-Warning 'Cannot unregister gateway. Stop the phone gateway and clear its old webhook before reactivation. Reconcile replies manually.'
         }
         Enable-ScheduledTask -TaskName $taskName | Out-Null
@@ -156,6 +160,7 @@ try {
     $gateway = $null
     if (Test-Path $config) { $gateway = (Get-Content $config -Raw | ConvertFrom-Json).Providers.SmsGate }
     if ($Mode -eq 'Gateway') {
+        $null = Get-BridgeHook $gateway 'system:ping'
         $hook = Get-BridgeHook $gateway
         if ($hook -and $previous -eq 'CallCentre') { throw 'Remove the stale gateway webhook and check queued replies on the phone first.' }
     }

@@ -35,6 +35,13 @@ $incoming = @($hooks | Where-Object { $_.event -eq 'sms:received' })
 if ($incoming.Count -ne 1 -or $incoming[0].url -cne 'https://office.massey-smiles.co.nz/smsgateway/webhooks/smsgate') {
     throw 'Register exactly one local sms:received webhook as described in PRODUCTION.md.'
 }
+$pings = @($hooks | Where-Object { $_.event -eq 'system:ping' })
+if (!$pings.Count) {
+    $body = @{event='system:ping'; url=$incoming[0].url} | ConvertTo-Json
+    $null = Invoke-RestMethod -Uri ($gateway.Url.TrimEnd('/') + '/webhooks') -Method Post -Headers @{ Authorization = "Basic $credentials" } -ContentType application/json -Body $body -TimeoutSec 10 -MaximumRedirection 0
+} elseif ($pings.Count -ne 1 -or $pings[0].url -cne $incoming[0].url) {
+    throw 'Check the system:ping webhook on the phone.'
+}
 $key = (Get-Content $settings -Raw | ConvertFrom-Json).BRIDGE_API_KEY
 
 # The release

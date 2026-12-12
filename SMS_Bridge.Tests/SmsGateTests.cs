@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -28,19 +29,81 @@ public class SmsGateTests : IDisposable
 
     public void Dispose() => _dir.Delete(true);
 
-    private SmsGateSmsProvider Provider() => new(new HttpClient(_phone), new(_config),
-        new SmsReceivedHandler(SmsProviderType.SmsGate, new BridgeHealth(), directory: _dir.FullName));
+    private SmsGateSmsProvider Provider(TimeProvider? clock = null) => new(new HttpClient(_phone), new(_config),
+        new SmsReceivedHandler(SmsProviderType.SmsGate, new BridgeHealth(), directory: _dir.FullName), clock);
 
-    private static HttpRequest Hook(string id)
+    private static HttpRequest Hook(string id, string sender = "+6421000000", string message = "YES", bool ping = false,
+        DateTimeOffset? receivedAt = null)
     {
         var request = new DefaultHttpContext().Request;
         var time = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
-        var body = JsonSerializer.Serialize(new { id, deviceId = "phone", @event = "sms:received",
-            payload = new { sender = "+6421000000", message = "YES", receivedAt = "2026-12-12T11:15:00+13:00" } });
+        object payload = ping ? new { health = new { status = "pass" } }
+            : new { sender, message, receivedAt = receivedAt ?? DateTimeOffset.UtcNow };
+        var body = JsonSerializer.Serialize(new { id, deviceId = "phone", @event = ping ? "system:ping" : "sms:received", payload });
         request.Body = new MemoryStream(Encoding.UTF8.GetBytes(body));
         request.Headers["X-Timestamp"] = time;
         request.Headers["X-Signature"] = Convert.ToHexString(HMACSHA256.HashData("test-key"u8, Encoding.UTF8.GetBytes(body + time)));
         return request;
+    }
+
+    [Fact]
+    public async Task Only_fresh_signed_pings_restore_health_after_ten_minutes()
+    {
+        var clock = new FrozenClock();
+        clock.Now = clock.Now.AddHours(-1);
+        var gateway = Provider(clock);
+        Assert.True((await gateway.PhoneStatusAsync()).Up);
+        await gateway.ReceiveAsync(Hook("ping", ping: true));
+        clock.Now = clock.Now.AddMinutes(10);
+        await gateway.ReceiveAsync(Hook("ping", ping: true));
+        var bad = Hook("bad", ping: true);
+        bad.Headers["X-Signature"] = new string('0', 64);
+        await gateway.ReceiveAsync(bad);
+        Assert.False((await gateway.PhoneStatusAsync()).Up);
+        await gateway.ReceiveAsync(Hook("fresh", ping: true));
+        Assert.True((await gateway.PhoneStatusAsync()).Up);
+        Assert.Empty(await gateway.GetReceivedMessages());
+        _phone.HasPing = false;
+        Assert.False((await gateway.PhoneStatusAsync()).Up);
+    }
+
+    [Fact]
+    public async Task External_heartbeat_matches_only_the_marker_from_any_sender_and_sends_nothing()
+    {
+        const string marker = "SMS-BRIDGE-HEARTBEAT";
+        var clock = new FrozenClock();
+        var gateway = Provider(clock);
+        var first = clock.Now.AddMinutes(1);
+        clock.Now = first;
+        await gateway.ReceiveAsync(Hook("early", message: marker, receivedAt: first));
+        clock.Now = first.AddMinutes(5);
+        await gateway.ReceiveAsync(Hook("ping", ping: true));
+        Assert.True((await gateway.PhoneStatusAsync()).Up);
+
+        clock.Now = first.AddHours(1).AddMinutes(5);
+        await gateway.ReceiveAsync(Hook("ping2", ping: true));
+        await gateway.ReceiveAsync(Hook("early", message: marker, receivedAt: first));
+        await gateway.ReceiveAsync(Hook("patient", message: marker + " please call", receivedAt: clock.Now));
+        Assert.False((await gateway.PhoneStatusAsync()).Up);
+        await gateway.ReceiveAsync(Hook("late", "0219999999", " sms-bridge-heartbeat ", receivedAt: clock.Now));
+        Assert.True((await gateway.PhoneStatusAsync()).Up);
+        Assert.Empty(_phone.Posts);
+        Assert.Equal(marker + " please call", Assert.Single(await gateway.GetReceivedMessages()).MessageText);
+    }
+
+    [Fact]
+    public async Task Hourly_sms_is_due_five_minutes_after_opening_and_stops_at_closing()
+    {
+        var clock = new FrozenClock();
+        var gateway = Provider(clock);
+        clock.Now = clock.Now.AddMinutes(5);
+        Assert.True((await gateway.PhoneStatusAsync()).Up);
+        clock.Now = clock.Now.AddMinutes(1);
+        Assert.False((await gateway.PhoneStatusAsync()).Up);
+        clock.Now = clock.Now.AddHours(11).AddMinutes(55);
+        await gateway.ReceiveAsync(Hook("night", ping: true));
+        Assert.True((await gateway.PhoneStatusAsync()).Up);
+        Assert.Empty(_phone.Posts);
     }
 
     [Fact]
@@ -73,7 +136,7 @@ public class SmsGateTests : IDisposable
             ReceivedAt: DateTime.Now, Delivery: new(OutboundSmsStatus.Pending));
         await store.AddAsync(record);
         SmsQueueService Queue() => new(Provider(), _config, new BridgeHealth(), store,
-            new PrincipleApiClient(new HttpClient(_phone), _config, new(_config)), new FrozenClock());
+            new PrincipleApiClient(new HttpClient(_phone), _config, new(_config)), new FrozenClock { Now = DateTimeOffset.UtcNow });
         await Queue().ProcessAsync();
         Assert.Equal(OutboundSmsStatus.AwaitingResult, (await store.UnfinishedAsync()).Single().Delivery!.Status);
         Assert.Equal(id, Assert.Single(_phone.Posts));
@@ -84,16 +147,27 @@ public class SmsGateTests : IDisposable
 
     private class FrozenClock : TimeProvider
     {
+        public DateTimeOffset Now = DateTimeOffset.Parse("2026-12-13T07:59:00+13:00").ToUniversalTime();
+        public override DateTimeOffset GetUtcNow() => Now;
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
-            => base.CreateTimer(callback, state, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        {
+            return base.CreateTimer(callback, state, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
     }
 
     private sealed class Phone : HttpMessageHandler
     {
         public List<Guid> Posts { get; } = [];
+        public bool HasPing = true;
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             Assert.Equal("Basic", request.Headers.Authorization?.Scheme);
+            if (request.RequestUri!.AbsolutePath == "/webhooks")
+            {
+                var events = HasPing ? new[] { "sms:received", "system:ping" } : new[] { "sms:received" };
+                return new(HttpStatusCode.OK) { Content = JsonContent.Create(events.Select(e =>
+                    new { @event = e, url = "https://office.massey-smiles.co.nz/smsgateway/webhooks/smsgate" })) };
+            }
             if (request.Method == HttpMethod.Post)
             {
                 Assert.Equal("/message", request.RequestUri!.AbsolutePath);

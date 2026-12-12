@@ -20,7 +20,7 @@ Before switching, pause reminders, let the queue drain and check for unconfirmed
 
 1. Schedule a quiet period. Pause new reminders, drain pending and unconfirmed sends, and check the handset against Principle. Keep the existing desktop install, pairing and scheduled task for rollback. Record the installed build from `/smsgateway/gateway-status` and back up the settings securely.
 2. Install the standard APK. Enable Local Server only, SMS send/receive permissions, automatic startup and unrestricted background activity. Reserve a stable address. Keep the API private. Use an encrypted private link or trusted HTTPS endpoint for the phone API because local Basic authentication alone exposes credentials and patient content over plain HTTP.
-3. Set a strong webhook signing key on the phone and enable automatic time on both hosts. Let the switch script manage the sms:received webhook. Disable RCS on this dedicated SMS handset. Keep the phone local API available for the installer's preflight.
+3. Set a strong webhook signing key on the phone and enable automatic time on both hosts. Set [Settings → Ping](https://docs.sms-gate.app/features/ping/) to **300 seconds**. The switch script manages both `sms:received` and `system:ping` at the same callback. Disable RCS on this dedicated SMS handset. Keep the phone local API available for the installer's preflight.
 4. Preserve `C:\ProgramData\SMS_Bridge\install-settings.json` with the existing Principle and bridge keys. The switch script writes the following structure to a separate admin-only `C:\ProgramData\SMS_Bridge\smsgate.json`, replacing the examples with the local server credentials and the same signing key.
 
 ```json
@@ -36,6 +36,14 @@ Before switching, pause reminders, let the queue drain and check for unconfirmed
   }
 }
 ```
+
+## Heartbeat setup
+
+The switch script's pinned bootstrap build predates heartbeat monitoring. Install a release containing heartbeat support with the matching installer after bootstrapping or when upgrading. The installer adds the ping webhook alongside the existing incoming SMS webhook. Copy the release's warning script to reception.
+
+On the sending phone, schedule one ordinary SMS containing only `SMS-BRIDGE-HEARTBEAT` to the practice number every hour on the hour from 8am through 7pm daily, New Zealand time. Use one sender at a time so a second automation cannot mask a failure. The bridge accepts the marker from any number, ignoring capitalisation and surrounding whitespace. It never sends a test text or forwards the marker to Principle.
+
+Set up the sending automation before rollout. Verify that the phone sends while locked, that the practice handset receives an SMS, and that `/smsgateway/phone-status` shows both a recent ping and the SMS heartbeat time. A sender failure can raise the same warning as a receiving failure. A successful heartbeat cannot verify a write to Principle.
 
 ## Maintainer release and manual installation
 
@@ -86,7 +94,7 @@ Principle doesn't report texts that fail to go out, and the bridge can't report 
 
 The box appears on the first failed check. Once dismissed, it reappears at most once an hour while texts still aren't going out, counted from the dismissal. The time of the last dismissal is kept in `%LOCALAPPDATA%\SMS_Bridge\warned-at` on reception, and a good check deletes it, so the next outage warns at once. If that file can't be read or written, the box shows on every check. The task never opens a second box while one is still open.
 
-Phone status checks the gateway webhook registration, outstanding confirmations and stuck bridge operations. It cannot prove carrier coverage.
+Phone status checks both webhook registrations, outstanding confirmations and stuck bridge operations. Ten minutes without a signed ping, including after startup, raises a fault. From 8am until 8pm NZ time the bridge allows five minutes for each hourly SMS and uses the handset receipt time to ignore retries from earlier hours. A fresh heartbeat clears the SMS fault. The hourly check pauses overnight. After a service restart the first expected SMS is at the next scheduled hour. The warning appears on reception's next check while signed in.
 
 The release includes the script as `Scripts\check-sms.ps1`. Copy it to reception as `C:\ProgramData\SMS_Bridge\check-sms.ps1`. Then, signed in on reception as the user who will see the box, run this in PowerShell (no elevation needed), with `BRIDGE_API_KEY` from the server's `install-settings.json` and Corrin's number in place of the `<...>` values:
 

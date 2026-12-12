@@ -15,8 +15,17 @@ public sealed class SmsGateSmsProvider : ISmsProvider
     private readonly byte[] _key;
     private readonly ConcurrentDictionary<SmsBridgeId, MessageStatusRecord> _recent = new();
 
-    public SmsGateSmsProvider(HttpClient http, Configuration settings, SmsReceivedHandler inbox)
+    private readonly TimeProvider _clock;
+    private readonly DateTimeOffset _started;
+    private DateTimeOffset? _lastSmsHeartbeat;
+    private readonly object _heartbeat = new();
+    private readonly Queue<string> _pingIds = new();
+    private DateTimeOffset _lastPing;
+
+    public SmsGateSmsProvider(HttpClient http, Configuration settings, SmsReceivedHandler inbox, TimeProvider? clock = null)
     {
+        _clock = clock ?? TimeProvider.System;
+        _started = _lastPing = _clock.GetUtcNow();
         string Setting(string name) => settings.GetRequiredProviderSetting("SmsGate", name);
         _http = http;
         _http.BaseAddress = new Uri(Setting("Url").TrimEnd('/') + "/");
@@ -27,14 +36,33 @@ public sealed class SmsGateSmsProvider : ISmsProvider
         _inbox = inbox;
     }
 
+    private bool MissingSmsHeartbeat(DateTimeOffset now)
+    {
+        // During the five-minute grace period the previous hour is still due.
+        var due = SendWindow.PracticeTime(now.AddMinutes(-5));
+        var hour = new DateTimeOffset(due.Year, due.Month, due.Day, due.Hour, 0, 0, due.Offset);
+        return SendWindow.IsOpen(now) && SendWindow.IsOpen(hour) && hour >= _started
+            && (_lastSmsHeartbeat == null || _lastSmsHeartbeat < hour);
+    }
+
     public async Task<PhoneStatusResponse> PhoneStatusAsync()
     {
         try
         {
             var hooks = await _http.GetFromJsonAsync<JsonElement[]>("webhooks");
-            bool ready = hooks?.Any(h => h.GetProperty("event").GetString() == "sms:received"
-                && h.GetProperty("url").GetString()!.EndsWith("/smsgateway/webhooks/smsgate", StringComparison.Ordinal)) == true;
-            return new(ready, ready ? "SMS Gateway reachable" : "Incoming SMS webhook missing");
+            bool Registered(string name) => hooks?.Any(h => h.GetProperty("event").GetString() == name
+                && h.GetProperty("url").GetString() == "https://office.massey-smiles.co.nz/smsgateway/webhooks/smsgate") == true;
+            if (!Registered("sms:received")) return new(false, "Incoming SMS webhook missing");
+            if (!Registered("system:ping")) return new(false, "Gateway ping webhook missing");
+            lock (_heartbeat)
+            {
+                var now = _clock.GetUtcNow();
+                if (now - _lastPing >= TimeSpan.FromMinutes(10)) return new(false, "No gateway ping for 10 minutes");
+                if (MissingSmsHeartbeat(now)) return new(false, "Hourly SMS heartbeat missing");
+                var ping = _pingIds.Count == 0 ? "Waiting for first gateway ping" : $"Last ping {(int)(now - _lastPing).TotalSeconds}s ago";
+                var sms = _lastSmsHeartbeat is { } last ? $"last SMS heartbeat {SendWindow.PracticeTime(last):ddd HH:mm}" : "waiting for first SMS heartbeat";
+                return new(true, $"{ping}, {sms}");
+            }
         }
         catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or KeyNotFoundException)
         {
@@ -61,10 +89,34 @@ public sealed class SmsGateSmsProvider : ISmsProvider
         Envelope? hook;
         try { hook = JsonSerializer.Deserialize<Envelope>(body.GetBuffer().AsSpan(0, (int)body.Length), new JsonSerializerOptions(JsonSerializerDefaults.Web)); }
         catch (JsonException) { return Results.BadRequest(); }
-        if (hook?.Event != "sms:received" || hook.Payload is not { } sms ||
-            string.IsNullOrWhiteSpace(hook.DeviceId) || string.IsNullOrWhiteSpace(hook.Id) ||
-            string.IsNullOrWhiteSpace(sms.Sender) || sms.Message == null || sms.ReceivedAt == default)
+        if (hook?.Payload is not { } sms || string.IsNullOrWhiteSpace(hook.DeviceId) || string.IsNullOrWhiteSpace(hook.Id))
             return Results.BadRequest();
+        if (hook.Event == "system:ping" && sms.Health.ValueKind == JsonValueKind.Object)
+        {
+            lock (_heartbeat)
+            {
+                if (!_pingIds.Contains(hook.Id))
+                {
+                    _lastPing = _clock.GetUtcNow();
+                    _pingIds.Enqueue(hook.Id);
+                    // Gateway retries can span two days at five-minute ping intervals.
+                    if (_pingIds.Count > 2 * 24 * 12) _pingIds.Dequeue();
+                }
+            }
+            return Results.Ok();
+        }
+        if (hook.Event != "sms:received" || string.IsNullOrWhiteSpace(sms.Sender) || sms.Message == null || sms.ReceivedAt == default)
+            return Results.BadRequest();
+        if (sms.Message.Trim().Equals("SMS-BRIDGE-HEARTBEAT", StringComparison.OrdinalIgnoreCase))
+        {
+            lock (_heartbeat)
+            {
+                if (sms.ReceivedAt <= _clock.GetUtcNow().AddMinutes(1) &&
+                    (_lastSmsHeartbeat == null || sms.ReceivedAt > _lastSmsHeartbeat))
+                    _lastSmsHeartbeat = sms.ReceivedAt;
+            }
+            return Results.Ok();
+        }
 
         var id = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes(hook.DeviceId + "/" + hook.Id)).AsSpan(0, 16));
         _inbox.ReceiveOnce(id, sms.Sender, sms.Message, sms.ReceivedAt.LocalDateTime);
@@ -72,7 +124,7 @@ public sealed class SmsGateSmsProvider : ISmsProvider
     }
 
     private record Envelope(string DeviceId, string Id, string Event, Payload Payload);
-    private record Payload(string Sender, string Message, DateTimeOffset ReceivedAt);
+    private record Payload(string? Sender, string? Message, DateTimeOffset ReceivedAt, JsonElement Health);
 
     private static Guid AttemptId(SmsBridgeId id, int attempt) => attempt == 0 ? id.Value :
         new Guid(SHA256.HashData(Encoding.UTF8.GetBytes($"{id.Value:D}/{attempt}")).AsSpan(0, 16));
