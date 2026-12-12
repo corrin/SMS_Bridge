@@ -123,7 +123,7 @@ Set Principle's webhook URL to `https://office.massey-smiles.co.nz/smsgateway/we
 
 Principle's built-in SMS must be off. While it is on, Principle sends each outbound message itself (the message shows `practicePhoneNumber: "TNZ"` and turns `sent` within seconds), so with the webhook enabled every patient gets the text twice, and replies to the TNZ number go straight into Principle, bypassing the bridge. With it off, outbound messages show `"Via API"` and stay `pending`.
 
-1. The install prints `gateway-status` and the phone's state; after registration, `http://localhost:5170/smsgateway/phone-status` with the `X-API-Key` header returns `"up": true`, and Dental Practice Admin reports a successful **Text check**. From any other LAN machine, port 5170 on the server should refuse or time out.
+1. The install prints `gateway-status` and the phone's state; after registration, `http://localhost:5170/smsgateway/phone-status` with the `X-API-Key` header returns `"up": true`, and Dental Practice Admin reports a successful **Text check**. From a LAN workstation, port 5170 on the server should refuse or time out.
 2. From outside the office, request `https://office.massey-smiles.co.nz/smsgateway/gateway-status` with `X-API-Key` set to `BRIDGE_API_KEY`. Expect HTTP 200 and the build identity, with a trusted certificate. Without that header, expect 401.
 3. Send an SMS from Principle to a controlled test patient/phone, then reply. Verify both directions and the `PrincipleOutboundSmsQueued` and `PrincipleInboundSmsCreated` log events.
 4. Restart the server without signing in. Restart the handset, interrupt Wi-Fi, then restore it. Repeat a controlled round trip and verify one copy each way.

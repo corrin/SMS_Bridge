@@ -21,7 +21,7 @@ if (-not (Test-Path $settings)) {
     @{
         BRIDGE_API_KEY = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
         Principle = @{ API_KEY = $apiKey; WEBHOOK_SECRET = $webhookSecret }
-        Hosting = @{ ListenUrl = 'http://localhost:5170;http://192.168.192.30:5170' }
+        Hosting = @{ ListenUrl = 'http://localhost:5170' }
     } | ConvertTo-Json | Set-Content $settings -Encoding UTF8
 }
 if (-not (Test-Path $gatewayFile)) { throw 'Configure smsgate.json as described in PRODUCTION.md first.' }
@@ -90,7 +90,6 @@ sc.exe config SMS_Bridge obj= 'NT AUTHORITY\LocalService' start= auto | Out-Null
 if ($LASTEXITCODE) { throw 'Service configuration failed' }
 sc.exe failure SMS_Bridge reset= 86400 actions= restart/60000/restart/60000/restart/60000 | Out-Null
 if ($LASTEXITCODE) { throw 'Service recovery configuration failed' }
-if (-not (Get-NetFirewallRule -DisplayName 'SMS bridge from reception' -ErrorAction SilentlyContinue)) { New-NetFirewallRule -DisplayName 'SMS bridge from reception' -Direction Inbound -Protocol TCP -LocalPort 5170 -RemoteAddress 192.168.192.125 -Action Allow -Profile Any | Out-Null }
 
 # HTTPS for office.massey-smiles.co.nz, the address Principle's webhook is registered against.
 $site = @'
