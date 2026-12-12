@@ -161,7 +161,7 @@ namespace SMS_Bridge.Services
             var reason = $"missed while the bridge was down and found {(now - message.CreatedAt).TotalHours:0.#} hours after Principle created it, over the {_maxAge.TotalHours:0.#} hour limit";
             var smsBridgeId = new SmsBridgeId(Guid.NewGuid());
             // ReceivedAt is Principle's creation time, so a text missed overnight waits for sending
-            // hours and its sending hours count from when it was meant to go.
+            // hours, and its sending hours before giving up count from RecoveredAt, when it was found.
             var record = new PrincipleOutboundSmsMapRecord(
                 PrincipleMessageId: message.Id,
                 SmsBridgeId: smsBridgeId.Value.ToString(),
@@ -171,6 +171,7 @@ namespace SMS_Bridge.Services
                 Body: message.Body,
                 ReceivedAt: message.CreatedAt,
                 PracticePhoneNumber: message.PracticePhoneNumber,
+                RecoveredAt: now,
                 Delivery: tooOld
                     ? new OutboundDelivery(OutboundSmsStatus.Failed, FinishedAt: now, LastError: reason)
                     : new OutboundDelivery(OutboundSmsStatus.Pending)

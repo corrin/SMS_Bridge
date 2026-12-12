@@ -97,6 +97,24 @@ public class PrincipleMissedSmsSweepTests : IDisposable
     }
 
     [Fact]
+    public async Task A_missed_text_past_the_give_up_time_but_within_the_age_limit_is_sent()
+    {
+        _clock.Now = NzTime(2026, 12, 12, 14, 16);
+        _principle.Pages[AppointmentsPath] = new() { new() { Appointment("patient-1") } };
+        _principle.Pages[SmsPath("patient-1")] = new() { new()
+        {
+            Sms("missed", "patient-1", NzTime(2026, 12, 12, 8, 30)),
+        } };
+
+        await _sweep.SweepAsync();
+        await RunQueue();
+
+        Assert.Single(_provider.Sends);
+        Assert.Equal($"{SmsPath("patient-1")}/missed/status sent", Assert.Single(_principle.Patches));
+        Assert.Empty(await _store.FailedAsync());
+    }
+
+    [Fact]
     public async Task Texts_the_store_knows_or_too_old_to_judge_are_ignored()
     {
         Assert.True(await _store.AddAsync(new PrincipleOutboundSmsMapRecord(

@@ -87,6 +87,9 @@ namespace SMS_Bridge.Models
         string Body,
         DateTimeOffset ReceivedAt,
         string? PracticePhoneNumber = null,
-        OutboundDelivery? Delivery = null
+        OutboundDelivery? Delivery = null,
+        // Set when the sweep found a text the webhook missed: its give-up clock starts here,
+        // not at ReceivedAt, so a text missed for hours isn't given up on as soon as it is found.
+        DateTimeOffset? RecoveredAt = null
     );
 }
