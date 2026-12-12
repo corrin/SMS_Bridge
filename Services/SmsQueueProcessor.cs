@@ -52,6 +52,7 @@ namespace SMS_Bridge.Services
         {
             public required SendSmsRequest Request { get; init; }
             public required DateTimeOffset ReceivedAt { get; init; }
+            public DateTimeOffset? RecoveredAt { get; init; }
             public required OutboundDelivery Delivery { get; set; }
             public PrincipleOutboundSmsMapRecord? Principle { get; init; }
             public int ReportAttempts { get; set; }
@@ -156,6 +157,7 @@ namespace SMS_Bridge.Services
                 CallbackUrl: null,
                 SenderId: record.PracticePhoneNumber),
             ReceivedAt = record.ReceivedAt,
+            RecoveredAt = record.RecoveredAt,
             Delivery = record.Delivery!,
             Principle = record
         };
@@ -270,7 +272,7 @@ namespace SMS_Bridge.Services
 
             foreach (var (smsBridgeId, job) in due.ToList())
             {
-                if (SendWindow.SendingTimeBetween(job.ReceivedAt, now) >= _giveUpAfter)
+                if (SendWindow.SendingTimeBetween(job.RecoveredAt ?? job.ReceivedAt, now) >= _giveUpAfter)
                 {
                     await FinishAsync(smsBridgeId, job, OutboundSmsStatus.Failed,
                         $"not sent within {_giveUpAfter.TotalHours:0.#} sending hours; last problem: {job.Delivery.LastError ?? "none recorded"}");
