@@ -38,10 +38,12 @@ public sealed class SmsGateSmsProvider : ISmsProvider
 
     private bool MissingSmsHeartbeat(DateTimeOffset now)
     {
+        var local = SendWindow.PracticeTime(now);
+        if (local.Hour is < 7 or >= 17) return false;
         // During the five-minute grace period the previous hour is still due.
-        var due = SendWindow.PracticeTime(now.AddMinutes(-5));
+        var due = local.AddMinutes(-5);
         var hour = new DateTimeOffset(due.Year, due.Month, due.Day, due.Hour, 0, 0, due.Offset);
-        return SendWindow.IsOpen(now) && SendWindow.IsOpen(hour) && hour >= _started
+        return hour.Hour >= 7 && hour >= _started
             && (_lastSmsHeartbeat == null || _lastSmsHeartbeat < hour);
     }
 

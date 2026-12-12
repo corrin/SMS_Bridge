@@ -100,8 +100,12 @@ public class SmsGateTests : IDisposable
         Assert.True((await gateway.PhoneStatusAsync()).Up);
         clock.Now = clock.Now.AddMinutes(1);
         Assert.False((await gateway.PhoneStatusAsync()).Up);
-        clock.Now = clock.Now.AddHours(11).AddMinutes(55);
-        await gateway.ReceiveAsync(Hook("night", ping: true));
+        clock.Now = clock.Now.AddHours(9).AddMinutes(54);
+        await gateway.ReceiveAsync(Hook("afternoon", ping: true));
+        Assert.False((await gateway.PhoneStatusAsync()).Up);
+        clock.Now = clock.Now.AddMinutes(1);
+        Assert.Equal(17, SendWindow.PracticeTime(clock.Now).Hour);
+        Assert.True(SendWindow.IsOpen(clock.Now));
         Assert.True((await gateway.PhoneStatusAsync()).Up);
         Assert.Empty(_phone.Posts);
     }
@@ -147,7 +151,7 @@ public class SmsGateTests : IDisposable
 
     private class FrozenClock : TimeProvider
     {
-        public DateTimeOffset Now = DateTimeOffset.Parse("2026-12-13T07:59:00+13:00").ToUniversalTime();
+        public DateTimeOffset Now = DateTimeOffset.Parse("2026-12-13T06:59:00+13:00").ToUniversalTime();
         public override DateTimeOffset GetUtcNow() => Now;
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {

@@ -64,7 +64,7 @@ Before switching, pause reminders, let the queue drain and check for unconfirmed
 
 The switch script installs a pinned build on first use. The installer adds the ping webhook alongside the existing incoming SMS webhook on service upgrades. Copy the release's warning script to reception. Call Centre operates independently of both heartbeat checks.
 
-On the sending phone, schedule one ordinary SMS containing only `SMS-BRIDGE-HEARTBEAT` to the practice number every hour on the hour from 8am through 7pm daily, New Zealand time. Use one sender at a time so a second automation cannot mask a failure. The bridge accepts the marker from any number, ignoring capitalisation and surrounding whitespace. It never sends a test text or forwards the marker to Principle.
+On the sending phone, schedule one ordinary SMS containing only `SMS-BRIDGE-HEARTBEAT` to the practice number every hour on the hour from 7am through 4pm daily, New Zealand time. Use one sender at a time so a second automation cannot mask a failure. The bridge accepts the marker from any number, ignoring capitalisation and surrounding whitespace. It never sends a test text or forwards the marker to Principle.
 
 Set up the sending automation before rollout. Verify that the phone sends while locked, that the practice handset receives an SMS, and that `/smsgateway/phone-status` shows both a recent ping and the SMS heartbeat time. A sender failure can raise the same warning as a receiving failure. A successful heartbeat cannot verify a write to Principle.
 
@@ -117,7 +117,7 @@ The separate reception task, when installed, runs `check-sms.ps1` every 5 minute
 
 The box appears on the first failed check. Once dismissed, it reappears at most once an hour while texts still aren't going out, counted from the dismissal. The time of the last dismissal is kept in `%LOCALAPPDATA%\SMS_Bridge\warned-at` on reception, and a good check deletes it, so the next outage warns at once. If that file can't be read or written, the box shows on every check. The task never opens a second box while one is still open.
 
-Phone status checks both webhook registrations, outstanding confirmations and stuck bridge operations. Ten minutes without a signed ping, including after startup, raises a fault. From 8am until 8pm NZ time the bridge allows five minutes for each hourly SMS and uses the handset receipt time to ignore retries from earlier hours. A fresh heartbeat clears the SMS fault. The hourly check pauses overnight. After a service restart the first expected SMS is at the next scheduled hour. The warning appears on reception's next check while signed in.
+Phone status checks both webhook registrations, outstanding confirmations and stuck bridge operations. Ten minutes without a signed ping, including after startup, raises a fault. From 7am until 5pm NZ time the bridge allows five minutes for each hourly SMS and uses the handset receipt time to ignore retries from earlier hours. A fresh heartbeat clears the SMS fault. The hourly check pauses overnight. After a service restart the first expected SMS is at the next scheduled hour. The warning appears on reception's next check while signed in.
 
 The release includes the script as `Scripts\check-sms.ps1`. Copy it to reception as `C:\ProgramData\SMS_Bridge\check-sms.ps1`. Then, signed in on reception as the user who will see the box, run this in PowerShell (no elevation needed), with `BRIDGE_API_KEY` from the server's `install-settings.json` and Corrin's number in place of the `<...>` values:
 
