@@ -2,12 +2,26 @@
 
 OPENDENTAL runs the SMS_Bridge Windows service under LocalService. Caddy accepts HTTPS on office.massey-smiles.co.nz and forwards to localhost port 5170. The handset runs [SMS Gateway for Android](https://docs.sms-gate.app/installation/) in local server mode. No Windows sign-in is required.
 
-## Prepare the handset and server
+## Switch between the two installations
+
+On OPENDENTAL keep [Switch-Sms.ps1](Scripts/Switch-Sms.ps1) in an administrator-controlled directory. Run from that directory in elevated Windows PowerShell. For the desktop option sign in as MSAdministrator and keep Call Centre paired.
+
+```powershell
+.\Switch-Sms.ps1 Gateway
+.\Switch-Sms.ps1 CallCentre
+.\Switch-Sms.ps1 Status
+```
+
+Run **one** command for the desired mode. The first Gateway run downloads the pinned, checksum-verified Windows build, prompts for the phone URL, username, password and webhook signing key, and saves them in an ACL-restricted file. Subsequent switches reuse both installations. The switch registers or removes the incoming webhook, disables the inactive host and checks phone status. It attempts to restore the previous host on failure when the queue permits.
+
+Before switching, pause reminders, let the queue drain and check for unconfirmed messages. The script checks the persisted Principle queue. Direct API sends live in memory and must finish first. Check for replies around the switch and verify a controlled round trip afterwards. If the phone API is offline during rollback, stop the Android gateway and clear its webhook and outstanding retries before reactivation. Do not assume cross-provider deduplication.
+
+## One-time handset setup
 
 1. Schedule a quiet period. Pause new reminders, drain pending and unconfirmed sends, and check the handset against Principle. Keep the existing desktop install, pairing and scheduled task for rollback. Record the installed build from `/smsgateway/gateway-status` and back up the settings securely.
 2. Install the standard APK. Enable Local Server only, SMS send/receive permissions, automatic startup and unrestricted background activity. Reserve a stable address. Keep the API private. Use an encrypted private link or trusted HTTPS endpoint for the phone API because local Basic authentication alone exposes credentials and patient content over plain HTTP.
-3. Set a strong webhook signing key on the phone and enable automatic time on both hosts. Register one local `sms:received` webhook at `https://office.massey-smiles.co.nz/smsgateway/webhooks/smsgate` **only during the switch**, after stopping the desktop bridge. Disable RCS on this dedicated SMS handset. Keep the phone local API available for the installer's preflight.
-4. Preserve `C:\ProgramData\SMS_Bridge\install-settings.json` with the existing Principle and bridge keys. Put the following in a separate admin-only `C:\ProgramData\SMS_Bridge\smsgate.json`, replacing the examples with the local server credentials and the same signing key.
+3. Set a strong webhook signing key on the phone and enable automatic time on both hosts. Let the switch script manage the sms:received webhook. Disable RCS on this dedicated SMS handset. Keep the phone local API available for the installer's preflight.
+4. Preserve `C:\ProgramData\SMS_Bridge\install-settings.json` with the existing Principle and bridge keys. The switch script writes the following structure to a separate admin-only `C:\ProgramData\SMS_Bridge\smsgate.json`, replacing the examples with the local server credentials and the same signing key.
 
 ```json
 {
@@ -23,7 +37,7 @@ OPENDENTAL runs the SMS_Bridge Windows service under LocalService. Caddy accepts
 }
 ```
 
-## Release and switch
+## Maintainer release and manual installation
 
 After merging to master run `Scripts\publish_release.ps1` on the build machine. It publishes a self-contained win-x64 release from a fresh clone of master. Use the matching installer on OPENDENTAL in elevated PowerShell. The admin app's Caddy must already serve the sites directory.
 
@@ -36,7 +50,7 @@ Stop-ScheduledTask -TaskName 'SMS bridge'
 
 The installer leaves the desktop files in place, installs into `C:\Program Files\SMS_Bridge_Service` and starts service `SMS_Bridge`. On service upgrades run only the installer. Logs are under `C:\ProgramData\SMS_Bridge\od_logs`. Check the acceptance tests below before resuming reminders.
 
-## Roll back to Call Centre
+## Manual recovery if the switch script cannot start Call Centre
 
 [Desktop source and installer at 11257c2](https://github.com/corrin/SMS_Bridge/tree/rollback/call-centre-11257c2). The installed desktop build is the first choice for rollback.
 
