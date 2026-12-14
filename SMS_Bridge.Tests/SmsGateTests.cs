@@ -159,4 +159,53 @@ public class SmsGateTests : IDisposable
         Assert.Equal(OutboundSmsStatus.Sent, (await store.UnfinishedAsync()).Single().Delivery!.Status);
         Assert.Single(_phone.Posts);
     }
+
+    [Theory]
+    [InlineData("Sent", SmsStatus.Sent)]
+    [InlineData("Delivered", SmsStatus.Delivered)]
+    public async Task Link_loss_before_and_after_submission_never_duplicates_a_text(string state, SmsStatus expected)
+    {
+        var clock = new FrozenClock { Now = DateTimeOffset.Parse("2026-12-14T10:00:00+13:00") };
+        var store = new PrincipleOutboundSmsStore(_config, _dir.FullName);
+        var id = Guid.NewGuid();
+        var record = new PrincipleOutboundSmsMapRecord(PrincipleMessageId: "first", SmsBridgeId: id.ToString(),
+            PatientPhoneNumber: "+6421000000", PatientId: "p", PracticeId: "practice", Body: "test",
+            ReceivedAt: clock.Now, Delivery: new(OutboundSmsStatus.Pending));
+        await store.AddAsync(record);
+        SmsQueueService Queue(SmsGateSmsProvider provider) => new(provider, _config, new BridgeHealth(), store,
+            new PrincipleApiClient(new HttpClient(_phone), _config, new(_config)), clock);
+        var queue = Queue(Provider(clock));
+        _phone.Fail = new TaskCanceledException();
+        for (int i = 0; i < 3; i++)
+        {
+            await queue.ProcessAsync();
+            clock.Now = clock.Now.AddMinutes(1);
+            Assert.Equal(clock.Now, (await store.UnfinishedAsync()).Single().Delivery!.NextAttemptAt);
+        }
+        _phone.Fail = null;
+        await queue.ProcessAsync();
+        Assert.Equal(id, Assert.Single(_phone.Posts));
+        clock.Now = clock.Now.AddMinutes(20);
+        _phone.Fail = new HttpRequestException();
+        await queue.ProcessAsync();
+        Assert.Empty(await store.FailedAsync());
+        Assert.False(queue.WithSends(new(true, "ok")).Up);
+        _phone.Fail = null;
+        _phone.Posts.Clear(); // A missing gateway record returns 404.
+        var second = Guid.NewGuid();
+        await store.AddAsync(record with { PrincipleMessageId = "second", SmsBridgeId = second.ToString() });
+        var provider = Provider(clock);
+        queue = Queue(provider);
+        await queue.ProcessAsync();
+        Assert.Equal(second, Assert.Single(_phone.Posts));
+        _phone.Posts.Add(id);
+        _phone.State = state;
+        clock.Now = clock.Now.AddMinutes(1);
+        await queue.ProcessAsync();
+        Assert.Equal(2, _phone.Posts.Count);
+        Assert.Equal(2, (await store.UnfinishedAsync()).Count);
+        Assert.All(await store.UnfinishedAsync(), r => Assert.Equal(OutboundSmsStatus.Sent, r.Delivery!.Status));
+        Assert.Equal(expected, await provider.GetMessageStatus(new SmsBridgeId(id)));
+        Assert.True(queue.WithSends(new(true, "ok")).Up);
+    }
 }

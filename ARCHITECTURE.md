@@ -25,7 +25,7 @@
 - Holds texts while the phone can't send (`PhoneState` Unknown) and sends them when it can, one every 5 seconds
 - Holds texts while the phone isn't confirming sends (one unconfirmed after 30 seconds, or a timeout), sending one as a test every 15 minutes until one is confirmed; `phone-status` reports it
 
-- Retries a failed send after 1, 5, then every 15 minutes and checks uncertain sends by attempt ID
+- Retries a failed send after 1, 5, then every 15 minutes and checks uncertain sends by attempt ID. SMSGate connection failures before submission retry after one minute. After 15 minutes uncertain sends remain under review without blocking the queue
 - Sends held texts only 08:00–20:00 New Zealand time (`Services/SendWindow.cs`); a text that arrives outside those hours goes straight out
 - Gives up after `QueueSettings:GiveUpAfterSendingHours` of sending hours
 - Principle texts are kept in `PrincipleOutboundSmsStore`, so a restart resumes them; their outcome is set on the Principle message (`sent` or `failed`), and given-up ones are listed at `GET /smsgateway/failed-sms`
@@ -61,7 +61,7 @@
    - Returns message ID for tracking
 
 2. **GET /sms-status/{messageId}**
-   - Retrieves status of sent messages
+   - Retrieves status of sent messages. SMSGate Sent (5) means network acceptance. Delivered (1) requires an explicit gateway delivery result
    - Supports message tracking
 
 3. **GET /received-sms**
