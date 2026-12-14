@@ -143,12 +143,20 @@ try
     builder.Services.AddSingleton(TimeProvider.System);
     builder.Services.AddSingleton<SmsQueueService>();
     builder.Services.AddSingleton<PrincipleMissedSmsSweep>();
+    if (configuredProviderType == SmsProviderType.SmsGate)
+    {
+        builder.Services.AddSingleton<PhoneWatch>();
+    }
     builder.Services.AddApiKeyAuthentication(apiKey, configuredProviderType);
 
     var app = builder.Build();
 
     app.Services.GetRequiredService<ISmsProvider>(); // Force instantiation at startup
     app.Services.GetRequiredService<SmsQueueService>(); // Resumes texts stored before a restart without waiting for a new one
+    if (configuredProviderType == SmsProviderType.SmsGate)
+    {
+        app.Services.GetRequiredService<PhoneWatch>(); // Probes the phone every minute whether or not anyone asks for phone-status
+    }
     if (app.Services.GetRequiredService<PrincipleApiClient>().Enabled)
     {
         app.Services.GetRequiredService<PrincipleMissedSmsSweep>(); // Takes up texts Principle created while the bridge was down
