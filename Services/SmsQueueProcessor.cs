@@ -22,6 +22,17 @@ namespace SMS_Bridge.Services
         private static readonly TimeSpan UnconfirmedAfter = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan TestEvery = TimeSpan.FromMinutes(15);
 
+        // When to ask the phone, counted from the send, whether a Sent text was delivered. Delivery
+        // reports usually arrive within seconds; a carrier still retrying can take hours, and one
+        // that never reports leaves the text Sent, so checking stops after the last of these.
+        private static readonly TimeSpan[] DeliveryChecks =
+        {
+            TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(15),
+            TimeSpan.FromHours(1), TimeSpan.FromHours(4), TimeSpan.FromHours(24)
+        };
+        // Each check can wait out the phone's 5-second timeout while holding the queue lock.
+        private const int DeliveryChecksPerPass = 5;
+
         private readonly ISmsProvider _provider;
         private readonly SmsProviderType _providerType;
         private readonly BridgeHealth _health;
@@ -423,14 +434,89 @@ namespace SMS_Bridge.Services
         {
             foreach (var (id, job) in _jobs.Where(x => x.Value.Delivery.Status == OutboundSmsStatus.AwaitingResult).ToList())
             {
-                var status = await gateway.CheckAsync(id, job.Delivery.GatewayAttempt);
-                if (status == SmsStatus.Delivered)
-                    await FinishAsync(id, job, OutboundSmsStatus.Sent, null);
+                var (status, error) = await gateway.CheckAsync(id, job.Delivery.GatewayAttempt);
+                if (status is SmsStatus.Sent or SmsStatus.Delivered)
+                    await FinishSentAsync(id, job, delivered: status == SmsStatus.Delivered, now);
                 else if (status == SmsStatus.Failed)
-                    await SendFailedAsync(id, job, "Gateway reported send failure", confirmedFailure: true);
+                    await SendFailedAsync(id, job, $"Gateway reported send failure: {error ?? "no reason given"}", confirmedFailure: true);
                 else if (now - job.Delivery.SentAt > TimeSpan.FromMinutes(15))
                     await FinishAsync(id, job, OutboundSmsStatus.Failed, "Gateway outcome uncertain, check handset before resending");
             }
+
+            var watching = _jobs
+                .Where(x => x.Value.Delivery.Status == OutboundSmsStatus.Sent && x.Value.Delivery.DeliveryCheckAt <= now)
+                .OrderBy(x => x.Value.Delivery.DeliveryCheckAt)
+                .Take(DeliveryChecksPerPass)
+                .ToList();
+            foreach (var (id, job) in watching)
+            {
+                var (status, error) = await gateway.CheckAsync(id, job.Delivery.GatewayAttempt);
+                if (status == SmsStatus.Delivered)
+                {
+                    Logger.LogInfo(
+                        provider: _providerType,
+                        eventType: "MessageDelivered",
+                        SMSBridgeID: id,
+                        details: $"Carrier confirmed delivery to {job.Request.PhoneNumber}");
+                    await SaveAsync(id, job, job.Delivery with { DeliveredAt = now, DeliveryCheckAt = null, PrincipleReported = false });
+                }
+                else if (status == SmsStatus.Failed)
+                {
+                    // The network accepted the text, so a resend could reach the patient twice; staff decide.
+                    var reason = $"carrier reported the text undelivered: {error ?? "no reason given"}";
+                    Logger.LogError(
+                        provider: _providerType,
+                        eventType: "DeliveryFailed",
+                        SMSBridgeID: id,
+                        details: $"SMS to {job.Request.PhoneNumber} (patient {job.Principle?.PatientId ?? "none"}, Principle message {job.Principle?.PrincipleMessageId ?? "none"}) not delivered: {reason}");
+                    await SaveAsync(id, job, job.Delivery with
+                    {
+                        Status = OutboundSmsStatus.Failed,
+                        FinishedAt = now,
+                        LastError = reason,
+                        DeliveryCheckAt = null,
+                        PrincipleReported = false
+                    });
+                }
+                else
+                {
+                    var next = NextDeliveryCheck(job.Delivery.SentAt ?? now, now);
+                    if (next == null)
+                    {
+                        Logger.LogInfo(
+                            provider: _providerType,
+                            eventType: "DeliveryUnconfirmed",
+                            SMSBridgeID: id,
+                            details: $"No delivery report for {job.Request.PhoneNumber} after {DeliveryChecks[^1].TotalHours:0} hours; it stays sent");
+                    }
+                    else
+                    {
+                        // Still Sent, or the phone didn't answer: ask again later
+                    }
+                    await SaveAsync(id, job, job.Delivery with { DeliveryCheckAt = next });
+                    if (next == null && job.Delivery.PrincipleReported) _jobs.Remove(id);
+                    else
+                    {
+                        // Still watching, or its sent status is yet to reach Principle
+                    }
+                }
+            }
+        }
+
+        private static DateTimeOffset? NextDeliveryCheck(DateTimeOffset sentAt, DateTimeOffset now) =>
+            DeliveryChecks.Select(after => sentAt + after).Where(at => at > now).Cast<DateTimeOffset?>().FirstOrDefault();
+
+        // The network took the text. A Principle text is then watched for its delivery report.
+        private async Task FinishSentAsync(SmsBridgeId smsBridgeId, Job job, bool delivered, DateTimeOffset now)
+        {
+            await SaveAsync(smsBridgeId, job, job.Delivery with
+            {
+                Status = OutboundSmsStatus.Sent,
+                FinishedAt = now,
+                NextAttemptAt = null,
+                DeliveredAt = delivered ? now : null,
+                DeliveryCheckAt = delivered || job.Principle == null ? null : NextDeliveryCheck(job.Delivery.SentAt ?? now, now)
+            });
         }
 
         private async Task SendAsync(SmsBridgeId smsBridgeId, Job job)
@@ -685,6 +771,7 @@ namespace SMS_Bridge.Services
                 finished = _jobs
                     .Where(j => j.Value.Principle != null
                              && (j.Value.Delivery.Status is OutboundSmsStatus.Sent or OutboundSmsStatus.Failed)
+                             && !j.Value.Delivery.PrincipleReported
                              && j.Value.NextReportAt <= now)
                     .Select(j => (j.Key, j.Value))
                     .ToList();
@@ -697,7 +784,7 @@ namespace SMS_Bridge.Services
             foreach (var (smsBridgeId, job) in finished)
             {
                 var record = job.Principle!;
-                var status = job.Delivery.Status == OutboundSmsStatus.Sent ? "sent" : "failed";
+                var status = PrincipleStatus(job.Delivery);
                 bool done;
                 if (record.PatientId == null)
                 {
@@ -748,8 +835,21 @@ namespace SMS_Bridge.Services
                     await _lock.WaitAsync();
                     try
                     {
-                        await _store.UpdateAsync(record with { Delivery = job.Delivery with { PrincipleReported = true } });
-                        _jobs.Remove(smsBridgeId);
+                        // A delivery result that arrived during the report is reported on the next pass.
+                        if (PrincipleStatus(job.Delivery) == status)
+                        {
+                            job.Delivery = job.Delivery with { PrincipleReported = true };
+                            await _store.UpdateAsync(record with { Delivery = job.Delivery });
+                            if (job.Delivery.DeliveryCheckAt == null) _jobs.Remove(smsBridgeId);
+                            else
+                            {
+                                // Still watched for its delivery report
+                            }
+                        }
+                        else
+                        {
+                            // Changed while reporting
+                        }
                     }
                     finally
                     {
@@ -762,6 +862,12 @@ namespace SMS_Bridge.Services
                 }
             }
         }
+
+        // Principle's updateSMSMessageStatus values.
+        private static string PrincipleStatus(OutboundDelivery delivery) =>
+            delivery.Status == OutboundSmsStatus.Failed ? "failed"
+            : delivery.DeliveredAt != null ? "delivered"
+            : "sent";
 
         public bool TryGetProviderMessageID(Guid smsBridgeIdGuid, out Guid providerMessageIdGuid)
         {
