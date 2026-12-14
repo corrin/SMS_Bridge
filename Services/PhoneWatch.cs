@@ -3,9 +3,9 @@ using SMS_Bridge.SmsProviders;
 
 namespace SMS_Bridge.Services
 {
-    // Probes the phone's local API every minute and logs each result with its round trip, for
-    // outage and latency statistics. Unreachable lines count the minutes in a row; the first
-    // reachable line after them says how long the run lasted.
+    // Probes the phone's local API every minute for outage and latency statistics, logging one
+    // PhoneProbe event per probe with details like ping's: "reply time=84ms", "timeout time=5003ms",
+    // "refused time=12ms" or "unreachable time=40ms". Consecutive non-reply lines are minutes in a row.
     public class PhoneWatch
     {
         private static readonly TimeSpan Every = TimeSpan.FromMinutes(1);
@@ -14,7 +14,6 @@ namespace SMS_Bridge.Services
         private readonly TimeProvider _clock;
         private readonly ITimer _timer;
         private int _checking;
-        private int _unreachableInARow;
 
         public PhoneWatch(ISmsProvider provider, TimeProvider clock)
         {
@@ -23,7 +22,7 @@ namespace SMS_Bridge.Services
             _timer = _clock.CreateTimer(_ => _ = CheckAsync(), null, Every, Every);
         }
 
-        // One probe. Runs on the timer; tests call it directly. Returns the line logged.
+        // One probe. Runs on the timer; tests call it directly. Returns the details logged.
         public async Task<string?> CheckAsync()
         {
             if (Interlocked.Exchange(ref _checking, 1) == 1)
@@ -31,23 +30,10 @@ namespace SMS_Bridge.Services
             try
             {
                 var started = _clock.GetTimestamp();
-                var reachable = await _gateway.ReachableAsync();
-                var ms = (int)_clock.GetElapsedTime(started).TotalMilliseconds;
-                string line;
-                if (reachable)
-                {
-                    line = _unreachableInARow == 0
-                        ? $"Phone reachable in {ms} ms"
-                        : $"Phone reachable in {ms} ms after {_unreachableInARow} min unreachable";
-                    _unreachableInARow = 0;
-                }
-                else
-                {
-                    _unreachableInARow++;
-                    line = $"Phone unreachable after {ms} ms, {_unreachableInARow} min in a row";
-                }
-                Logger.LogInfo(SmsProviderType.SmsGate, reachable ? "PhoneReachable" : "PhoneUnreachable", line);
-                return line;
+                var result = await _gateway.ProbeAsync();
+                var details = $"{result} time={(int)_clock.GetElapsedTime(started).TotalMilliseconds}ms";
+                Logger.LogInfo(SmsProviderType.SmsGate, "PhoneProbe", details);
+                return details;
             }
             catch (Exception ex)
             {

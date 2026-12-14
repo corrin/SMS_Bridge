@@ -1,3 +1,4 @@
+using System.Net.Sockets;
 using Microsoft.Extensions.Configuration;
 using SMS_Bridge.Models;
 using SMS_Bridge.Services;
@@ -25,26 +26,27 @@ public class PhoneWatchTests : IDisposable
         new SmsReceivedHandler(SmsProviderType.SmsGate, new BridgeHealth(), directory: _dir.FullName)), new FrozenClock());
 
     [Fact]
-    public async Task Counts_unreachable_minutes_in_a_row_and_reports_the_run_when_the_phone_answers()
+    public async Task Logs_each_probe_like_ping_with_its_round_trip()
     {
         var watch = Watch();
-        Assert.Matches(@"^Phone reachable in \d+ ms$", await watch.CheckAsync());
+        Assert.Matches(@"^reply time=\d+ms$", await watch.CheckAsync());
 
-        _phone.Fail = new HttpRequestException("No route to host");
-        Assert.Matches(@"^Phone unreachable after \d+ ms, 1 min in a row$", await watch.CheckAsync());
         _phone.Fail = new TaskCanceledException("Timed out");
-        Assert.Matches(@"^Phone unreachable after \d+ ms, 2 min in a row$", await watch.CheckAsync());
+        Assert.Matches(@"^timeout time=\d+ms$", await watch.CheckAsync());
+        _phone.Fail = new HttpRequestException("Refused", new SocketException((int)SocketError.ConnectionRefused));
+        Assert.Matches(@"^refused time=\d+ms$", await watch.CheckAsync());
+        _phone.Fail = new HttpRequestException("No route to host", new SocketException((int)SocketError.HostUnreachable));
+        Assert.Matches(@"^unreachable time=\d+ms$", await watch.CheckAsync());
 
         _phone.Fail = null;
-        Assert.Matches(@"^Phone reachable in \d+ ms after 2 min unreachable$", await watch.CheckAsync());
-        Assert.Matches(@"^Phone reachable in \d+ ms$", await watch.CheckAsync());
+        Assert.Matches(@"^reply time=\d+ms$", await watch.CheckAsync());
     }
 
     [Fact]
-    public async Task Any_answer_from_the_phone_counts_as_reachable()
+    public async Task Any_answer_from_the_phone_is_a_reply()
     {
         _phone.HasPing = false;
-        Assert.Matches(@"^Phone reachable in \d+ ms$", await Watch().CheckAsync());
+        Assert.Matches(@"^reply time=\d+ms$", await Watch().CheckAsync());
     }
 
     [Fact]
@@ -55,6 +57,6 @@ public class PhoneWatchTests : IDisposable
         Assert.Null(await watch.CheckAsync());
 
         _phone.Fail = new HttpRequestException("No route to host");
-        Assert.Matches(@"^Phone unreachable after \d+ ms, 1 min in a row$", await watch.CheckAsync());
+        Assert.Matches(@"^unreachable time=\d+ms$", await watch.CheckAsync());
     }
 }

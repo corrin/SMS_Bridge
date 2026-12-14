@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -71,17 +72,22 @@ public sealed class SmsGateSmsProvider : ISmsProvider
         }
     }
 
-    // Whether the phone's local API answers at all; any HTTP status counts.
-    public async Task<bool> ReachableAsync()
+    // One probe of the phone's local API, named as ping names results: reply (any HTTP status),
+    // timeout, refused (the phone is there but nothing listens), or unreachable.
+    public async Task<string> ProbeAsync()
     {
         try
         {
             using var response = await _http.GetAsync("webhooks");
-            return true;
+            return "reply";
         }
-        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
+        catch (OperationCanceledException)
         {
-            return false;
+            return "timeout";
+        }
+        catch (HttpRequestException ex)
+        {
+            return ex.InnerException is SocketException { SocketErrorCode: SocketError.ConnectionRefused } ? "refused" : "unreachable";
         }
     }
 
