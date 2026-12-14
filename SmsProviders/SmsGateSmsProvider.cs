@@ -143,7 +143,7 @@ public sealed class SmsGateSmsProvider : ISmsProvider
                 using var response = await _http.PostAsJsonAsync("message", new
                 {
                     id = key, phoneNumbers = new[] { request.PhoneNumber },
-                    textMessage = new { text = request.Message }, ttl = 600, withDeliveryReport = false
+                    textMessage = new { text = request.Message }, ttl = 600, withDeliveryReport = true
                 });
                 if (response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.UnprocessableEntity)
                     return (Results.BadRequest(), id);
@@ -161,37 +161,51 @@ public sealed class SmsGateSmsProvider : ISmsProvider
         return (Results.Ok(), id);
     }
 
-    public async Task<SmsStatus> CheckAsync(SmsBridgeId id, int attempt)
+    public async Task<(SmsStatus Status, string? Error)> CheckAsync(SmsBridgeId id, int attempt)
     {
         var key = AttemptId(id, attempt);
         return await ReadStatusAsync(id, key);
     }
 
-    private async Task<SmsStatus> ReadStatusAsync(SmsBridgeId id, Guid key)
+    // The phone's states run Pending, Processed, Sent, Delivered, with Failed possible from any of
+    // them, Delivered included. Sent is the network accepting the text; Delivered and a Failed after
+    // Sent come only from the carrier's delivery report. A carrier still retrying, or one that never
+    // reports, leaves the text at Sent for good. The phone forgets texts older than its log lifetime
+    // setting, and those read as Unknown.
+    private async Task<(SmsStatus Status, string? Error)> ReadStatusAsync(SmsBridgeId id, Guid key)
     {
         try
         {
             var result = await _http.GetFromJsonAsync<JsonElement>($"message/{key:D}");
             var state = result.GetProperty("state").GetString() switch
             {
-                "Sent" or "Delivered" => SmsStatus.Delivered,
+                "Sent" => SmsStatus.Sent,
+                "Delivered" => SmsStatus.Delivered,
                 "Failed" or "Cancelled" => SmsStatus.Failed,
                 _ => SmsStatus.Pending
             };
+            string? error = null;
+            if (result.TryGetProperty("recipients", out var recipients) && recipients.ValueKind == JsonValueKind.Array)
+                error = recipients.EnumerateArray()
+                    .Select(r => r.TryGetProperty("error", out var e) && e.ValueKind == JsonValueKind.String ? e.GetString() : null)
+                    .FirstOrDefault(e => !string.IsNullOrWhiteSpace(e));
             var now = DateTime.Now;
             _recent[id] = new(id, new(key), state, _recent.GetValueOrDefault(id)?.SentAt ?? now, now);
             foreach (var item in _recent.Where(pair => pair.Value.StatusAt < now.AddDays(-1)))
                 _recent.TryRemove(item.Key, out _);
-            return state;
+            return (state, error);
         }
         catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or KeyNotFoundException)
         {
-            return SmsStatus.Unknown;
+            return (SmsStatus.Unknown, null);
         }
     }
 
-    public Task<SmsStatus> GetMessageStatus(SmsBridgeId id) => _recent.TryGetValue(id, out var r)
-        ? Task.FromResult(r.Status) : ReadStatusAsync(id, id.Value);
+    // A text at Sent can still be delivered or fail, so it is read again rather than from the cache.
+    public async Task<SmsStatus> GetMessageStatus(SmsBridgeId id) =>
+        _recent.TryGetValue(id, out var r) && r.Status != SmsStatus.Sent
+            ? r.Status
+            : (await ReadStatusAsync(id, r?.ProviderMessageID.Value ?? id.Value)).Status;
     public ProviderMessageId? GetProviderMessageID(SmsBridgeId id) => _recent.GetValueOrDefault(id)?.ProviderMessageID;
     public Task<IEnumerable<MessageStatusRecord>> GetRecentMessageStatuses() => Task.FromResult(_recent.Values.AsEnumerable());
     public Task<IEnumerable<ReceiveSmsRequest>> GetReceivedMessages() => _inbox.GetReceivedMessages();

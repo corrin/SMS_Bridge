@@ -109,6 +109,8 @@ Start-ScheduledTask -TaskName 'SMS bridge'
 
 The bridge polls the phone by attempt ID after submission and after service restart. Confirmed failures retry after 1, 5, then 15 minutes until the sending-hours deadline. Unresolved submissions are marked failed for manual checking after 15 minutes. Never resend an uncertain message without checking the handset. A sent status confirms dispatch rather than receipt by the patient.
 
+Each text asks the carrier for a delivery report. Principle is marked sent once the network accepts the text. The bridge then asks the phone again 1, 5 and 15 minutes, and 1, 4 and 24 hours after sending. It marks the text delivered, or failed if the carrier reports it undelivered, and stops checking after 24 hours. A text without a report stays sent. A text the carrier could not deliver is not resent. It appears in `/smsgateway/failed-sms` with the carrier's reason, logged as `DeliveryFailed`. Keep SMSGate's message log lifetime at two days or more so the phone still has the text when the last check runs.
+
 Incoming webhooks use HMAC-SHA256 over the raw body followed by the timestamp, with a five-minute clock tolerance. Receipt IDs suppress webhook retries even after deletion from the local inbox. Review `PrincipleInboundSmsFailed` and `PrincipleInboundSmsUnmatched` against the phone inbox. A saved reply does not guarantee a successful write to Principle.
 
 ## Dental Practice Admin alerts

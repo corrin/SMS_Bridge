@@ -107,13 +107,15 @@ namespace SMS_Bridge.Services
             }
         }
 
-        // Records still to be sent or awaiting the phone's result, and finished ones Principle hasn't been told about.
+        // Records still to be sent, awaiting the phone's result or awaiting a delivery report, and
+        // finished ones Principle hasn't been told about.
         public async Task<List<PrincipleOutboundSmsMapRecord>> UnfinishedAsync()
         {
             var records = await LoadAsync();
             return records
                 .Where(r => r.Delivery != null
                          && (r.Delivery.Status is OutboundSmsStatus.Pending or OutboundSmsStatus.AwaitingResult
+                             || r.Delivery.DeliveryCheckAt != null
                              || !r.Delivery.PrincipleReported))
                 .ToList();
         }
@@ -169,7 +171,7 @@ namespace SMS_Bridge.Services
             {
                 OutboundSmsStatus.Pending or OutboundSmsStatus.AwaitingResult => true,
                 OutboundSmsStatus.Failed => !ClearedByLaterSend(record, records),
-                _ => record.Delivery?.PrincipleReported == false
+                _ => record.Delivery?.PrincipleReported == false || record.Delivery?.DeliveryCheckAt != null
             };
 
         private static bool ClearedByLaterSend(PrincipleOutboundSmsMapRecord failed, List<PrincipleOutboundSmsMapRecord> records)
