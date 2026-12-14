@@ -17,6 +17,8 @@ namespace SMS_Bridge.Services
         // when someone chose to send it, still goes straight out.
         private static readonly TimeSpan HeldAfter = TimeSpan.FromMinutes(15);
 
+        private static readonly TimeSpan ReviewAfter = TimeSpan.FromMinutes(15);
+
         // The phone counts as not confirming once a send waits this long for its result. While it
         // isn't confirming, one held text goes out every TestEvery to test it, and nothing else.
         private static readonly TimeSpan UnconfirmedAfter = TimeSpan.FromSeconds(30);
@@ -43,6 +45,7 @@ namespace SMS_Bridge.Services
         private DateTimeOffset? _lastTestAt;
         // Read by phone-status without the queue lock, so a send in progress never delays it.
         private volatile string? _notConfirming;
+        private volatile string? _needsReview;
         private long _lastConfirmedTicks;
         private int _processing;
         private int _reporting;
@@ -55,6 +58,7 @@ namespace SMS_Bridge.Services
             public DateTimeOffset? RecoveredAt { get; init; }
             public required OutboundDelivery Delivery { get; set; }
             public PrincipleOutboundSmsMapRecord? Principle { get; init; }
+            public DateTimeOffset? NextCheckAt { get; set; }
             public int ReportAttempts { get; set; }
             public DateTimeOffset NextReportAt { get; set; } = DateTimeOffset.MinValue;
         }
@@ -315,7 +319,7 @@ namespace SMS_Bridge.Services
             var testSend = false;
             if (blocked == null && notConfirming != null)
             {
-                testSend = !_jobs.Values.Any(j => j.Delivery.Status == OutboundSmsStatus.AwaitingResult)
+                testSend = !_jobs.Values.Any(j => j.Delivery.Status == OutboundSmsStatus.AwaitingResult && j.NextCheckAt == null)
                         && (_lastTestAt == null || now - _lastTestAt >= TestEvery);
                 blocked = testSend ? null : notConfirming;
             }
@@ -395,6 +399,7 @@ namespace SMS_Bridge.Services
         {
             var oldestUnconfirmed = _jobs.Values
                 .Where(j => j.Delivery.Status == OutboundSmsStatus.AwaitingResult
+                         && j.NextCheckAt == null
                          && j.Delivery.SentAt is { } sentAt && now - sentAt > UnconfirmedAfter)
                 .Select(j => j.Delivery.SentAt)
                 .Min();
@@ -413,7 +418,7 @@ namespace SMS_Bridge.Services
         // Texts going nowhere mean texts aren't going out, however healthy the phone link looks.
         public PhoneStatusResponse WithSends(PhoneStatusResponse phone)
         {
-            var notConfirming = _notConfirming;
+            var notConfirming = _notConfirming ?? _needsReview;
             return notConfirming == null
                 ? phone
                 : new PhoneStatusResponse(Up: false, Detail: $"{phone.Detail}, texts: {notConfirming}");
@@ -421,16 +426,31 @@ namespace SMS_Bridge.Services
 
         private async Task CheckGatewayAsync(SmsGateSmsProvider gateway, DateTimeOffset now)
         {
-            foreach (var (id, job) in _jobs.Where(x => x.Value.Delivery.Status == OutboundSmsStatus.AwaitingResult).ToList())
+            var waiting = _jobs.Where(x => x.Value.Delivery.Status == OutboundSmsStatus.AwaitingResult);
+            // Only one overdue lookup may spend the phone timeout under the queue lock per pass.
+            var overdue = waiting.Where(x => x.Value.NextCheckAt <= now)
+                .OrderBy(x => x.Value.NextCheckAt).Take(1);
+            foreach (var (id, job) in waiting.Where(x => x.Value.NextCheckAt == null).Concat(overdue).ToList())
             {
-                var status = await gateway.CheckAsync(id, job.Delivery.GatewayAttempt);
-                if (status == SmsStatus.Delivered)
+                var (status, error) = await gateway.CheckAsync(id, job.Delivery.GatewayAttempt);
+                if (status is SmsStatus.Sent or SmsStatus.Delivered)
                     await FinishAsync(id, job, OutboundSmsStatus.Sent, null);
                 else if (status == SmsStatus.Failed)
-                    await SendFailedAsync(id, job, "Gateway reported send failure", confirmedFailure: true);
-                else if (now - job.Delivery.SentAt > TimeSpan.FromMinutes(15))
-                    await FinishAsync(id, job, OutboundSmsStatus.Failed, "Gateway outcome uncertain, check handset before resending");
+                    await SendFailedAsync(id, job, error ?? "Gateway reported send failure", confirmedFailure: true);
+                else if (now - job.Delivery.SentAt >= ReviewAfter)
+                {
+                    // An accepted POST can outlive the phone's message history. Only poll its ID.
+                    if (job.NextCheckAt == null)
+                        Logger.LogWarning(_providerType, "GatewayOutcomeUncertain",
+                            "Check the handset before resending. Still polling the original attempt.", id);
+                    job.NextCheckAt = now.AddMinutes(1);
+                }
+                if (status is SmsStatus.Sent or SmsStatus.Delivered or SmsStatus.Failed)
+                    job.NextCheckAt = null;
             }
+            var unresolved = _jobs.Values.Count(j => j.NextCheckAt != null);
+            _needsReview = unresolved == 0 ? null
+                : $"{unresolved} SMS awaiting confirmation over 15 minutes. Check handset before resending";
         }
 
         private async Task SendAsync(SmsBridgeId smsBridgeId, Job job)
@@ -438,6 +458,7 @@ namespace SMS_Bridge.Services
             using var _ = _health.Track($"SMS send {smsBridgeId}");
             string? error;
             int? statusCode = null;
+            var linkFailure = false;
             try
             {
                 var (result, _) = _provider is SmsGateSmsProvider gate
@@ -449,6 +470,8 @@ namespace SMS_Bridge.Services
             catch (Exception ex)
             {
                 error = ex.Message;
+                linkFailure = _provider is SmsGateSmsProvider &&
+                    (ex is OperationCanceledException or HttpRequestException { StatusCode: null });
             }
 
             // A 4xx is the provider refusing this text (a 400 for a list of numbers, say), so
@@ -460,7 +483,7 @@ namespace SMS_Bridge.Services
             }
             else if (error != null)
             {
-                await SendFailedAsync(smsBridgeId, job, error);
+                await SendFailedAsync(smsBridgeId, job, error, linkFailure: linkFailure);
                 return;
             }
             else
@@ -550,10 +573,10 @@ namespace SMS_Bridge.Services
         }
 
         // The text didn't go out; try again later, sooner for the first failures.
-        private async Task SendFailedAsync(SmsBridgeId smsBridgeId, Job job, string error, bool confirmedFailure = false)
+        private async Task SendFailedAsync(SmsBridgeId smsBridgeId, Job job, string error, bool confirmedFailure = false, bool linkFailure = false)
         {
             var attempts = job.Delivery.Attempts + 1;
-            var delay = RetryDelays[Math.Min(attempts, RetryDelays.Length) - 1];
+            var delay = linkFailure ? TimeSpan.FromMinutes(1) : RetryDelays[Math.Min(attempts, RetryDelays.Length) - 1];
             Logger.LogError(
                 provider: _providerType,
                 eventType: "SendFailed",

@@ -23,40 +23,40 @@ public class PhoneWatchTests : IDisposable
     public void Dispose() => _dir.Delete(true);
 
     private PhoneWatch Watch() => new(new SmsGateSmsProvider(new HttpClient(_phone), new(_config),
-        new SmsReceivedHandler(SmsProviderType.SmsGate, new BridgeHealth(), directory: _dir.FullName)), new FrozenClock());
+        new SmsReceivedHandler(SmsProviderType.SmsGate, new BridgeHealth(), directory: _dir.FullName)) { PingAsync = host => Task.FromResult("42ms") }, new FrozenClock());
 
     [Fact]
     public async Task Logs_each_probe_like_ping_with_its_round_trip()
     {
         var watch = Watch();
-        Assert.Matches(@"^reply time=\d+ms$", await watch.CheckAsync());
+        Assert.Matches(@"^icmp=42ms http=200 http_ms=\d+$", await watch.CheckAsync());
 
         _phone.Fail = new TaskCanceledException("Timed out");
-        Assert.Matches(@"^timeout time=\d+ms$", await watch.CheckAsync());
+        Assert.Matches(@"^icmp=42ms http=timeout http_ms=\d+$", await watch.CheckAsync());
         _phone.Fail = new HttpRequestException("Refused", new SocketException((int)SocketError.ConnectionRefused));
-        Assert.Matches(@"^refused time=\d+ms$", await watch.CheckAsync());
+        Assert.Matches(@"^icmp=42ms http=ConnectionRefused http_ms=\d+$", await watch.CheckAsync());
         _phone.Fail = new HttpRequestException("No route to host", new SocketException((int)SocketError.HostUnreachable));
-        Assert.Matches(@"^unreachable time=\d+ms$", await watch.CheckAsync());
+        Assert.Matches(@"^icmp=42ms http=HostUnreachable http_ms=\d+$", await watch.CheckAsync());
 
         _phone.Fail = null;
-        Assert.Matches(@"^reply time=\d+ms$", await watch.CheckAsync());
+        Assert.Matches(@"^icmp=42ms http=200 http_ms=\d+$", await watch.CheckAsync());
     }
 
     [Fact]
-    public async Task Any_answer_from_the_phone_is_a_reply()
+    public async Task Auth_failure_is_distinct_from_a_network_failure()
     {
-        _phone.HasPing = false;
-        Assert.Matches(@"^reply time=\d+ms$", await Watch().CheckAsync());
+        _phone.WebhookStatus = System.Net.HttpStatusCode.Unauthorized;
+        Assert.Matches(@"^icmp=42ms http=401 http_ms=\d+$", await Watch().CheckAsync());
     }
 
     [Fact]
-    public async Task A_failed_probe_is_logged_and_the_next_probe_still_runs()
+    public async Task The_next_probe_runs_after_an_unexpected_exception()
     {
         var watch = Watch();
         _phone.Fail = new InvalidOperationException("Unexpected");
         Assert.Null(await watch.CheckAsync());
 
-        _phone.Fail = new HttpRequestException("No route to host");
-        Assert.Matches(@"^unreachable time=\d+ms$", await watch.CheckAsync());
+        _phone.Fail = new HttpRequestException("No route to host", new SocketException((int)SocketError.HostUnreachable));
+        Assert.Matches(@"^icmp=42ms http=HostUnreachable http_ms=\d+$", await watch.CheckAsync());
     }
 }

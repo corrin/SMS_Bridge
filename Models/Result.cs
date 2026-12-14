@@ -9,7 +9,8 @@ namespace SMS_Bridge.Models
         Delivered,   // Got confirmation of delivery
         Failed,      // Got confirmation of failure
         Unknown,     // Generic/unexpected status
-        TimedOut     // No update received in time
+        TimedOut,    // No update received in time
+        Sent         // Network accepted the SMS
     }
 
     public record Result(
