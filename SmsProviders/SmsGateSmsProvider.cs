@@ -71,6 +71,20 @@ public sealed class SmsGateSmsProvider : ISmsProvider
         }
     }
 
+    // Whether the phone's local API answers at all; any HTTP status counts.
+    public async Task<bool> ReachableAsync()
+    {
+        try
+        {
+            using var response = await _http.GetAsync("webhooks");
+            return true;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
     public async Task<IResult> ReceiveAsync(HttpRequest request)
     {
         var timestamp = request.Headers["X-Timestamp"].ToString();
