@@ -46,6 +46,28 @@ public class SmsGateTests : IDisposable
         return request;
     }
 
+    [Theory]
+    [InlineData("X-Signature")]
+    [InlineData("X-Timestamp")]
+    [InlineData("changed-body")]
+    public async Task Rejected_webhook_leaves_inbox_and_receipt_id_available_for_signed_retry(string fault)
+    {
+        var gateway = Provider();
+        var request = Hook("retry");
+        if (fault == "changed-body")
+            request.Body = Hook("retry", message: "NO").Body;
+        else
+            request.Headers.Remove(fault);
+
+        Assert.Equal(401, ((IStatusCodeHttpResult)await gateway.ReceiveAsync(request)).StatusCode);
+        Assert.Empty(await gateway.GetReceivedMessages());
+        Assert.Empty(_dir.EnumerateFileSystemInfos());
+
+        Assert.Equal(200, ((IStatusCodeHttpResult)await gateway.ReceiveAsync(Hook("retry"))).StatusCode);
+        Assert.Equal("YES", Assert.Single(await Provider().GetReceivedMessages()).MessageText);
+        Assert.Empty(_phone.Posts);
+    }
+
     [Fact]
     public async Task Only_fresh_signed_pings_restore_health_after_ten_minutes()
     {
