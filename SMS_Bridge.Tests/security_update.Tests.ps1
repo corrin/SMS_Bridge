@@ -23,17 +23,21 @@ function Get-PublicJson($Uri) {
 }
 function Assert-ServiceIdentity { @{State='Running'} }
 function Read-BridgeVersion($Directory) { Get-Content "$Directory\version" }
+function Read-BridgeBuild($Directory) {
+    if (Test-Path "$Directory\legacy") { return $previousBuild }
+    return $build
+}
 function Get-Health { @{up=$true} }
 function Stop-Bridge { $script:stops++ }
 function Start-Bridge { $script:starts++ }
 function Wait-Healthy($Version) {
-    if ($Version -ne (Read-BridgeVersion $root) -or $Version -eq $broken) { throw 'Unhealthy' }
+    if ($Version -ne (Read-BridgeVersion $root) -or ($Version -eq $broken -and (Read-BridgeBuild $root) -eq $build)) { throw 'Unhealthy' }
 }
 function Get-GitHub($Path) {
     switch -Wildcard ($Path) {
         'releases/tags/*' {
             $script:requests++
-            return @{tag_name='bridge-v10.0.17';immutable=$immutable;body='Bridge source 34959cb39637dad4f5688a9880cabb380493552f. Workflow run 12.'
+            return @{tag_name="bridge-d6e81dd-v$Version";immutable=$immutable;published_at='2026-12-21T01:00:00Z';body='Bridge source d6e81dd58312cec9fe5a072932e500fd634bd708. Workflow run 12.'
                 assets=@(@{name='bridge.zip';digest="sha256:$digest"})}
         }
         'contents/*' { return @{sha=$blob} }
@@ -100,6 +104,19 @@ try {
     $broken=$null
     Run-Case
     Assert-Case ($result.status -eq 'verified' -and $result.verifiedUtc -and (Read-BridgeVersion $root) -eq '10.0.17') 'verified installation'
+    'old' | Set-Content "$root\legacy"
+    $Apply=$false
+    Run-Case
+    Assert-Case ($result.status -eq 'available' -and $result.releaseUtc -and $result.installedVersion -eq $result.version) 'source-only update'
+    $Apply=$true
+    $broken='10.0.17'
+    Run-Case
+    Assert-Case ($result.status -eq 'rolled_back' -and (Read-BridgeBuild $root) -eq $previousBuild) 'old source restored on failure'
+    $broken=$null
+    Run-Case
+    Assert-Case ($result.status -eq 'verified') 'source-only installation'
+    Run-Case
+    Assert-Case ($result.status -eq 'current' -and (Read-BridgeBuild $root) -eq $build) 'source upgrade with unchanged runtime'
 } finally {
     if ([IO.Path]::GetFullPath($base).StartsWith((Join-Path $env:TEMP 'bridge-test-'))) {
         Remove-Item -LiteralPath $base -Recurse -Force

@@ -9,8 +9,9 @@ $root = 'C:\Program Files\SMS_Bridge_Service'
 $data = 'C:\ProgramData\SMS_Bridge'
 $api = 'https://api.github.com/repos/corrin/SMS_Bridge'
 $workflow = '.github/workflows/servicing.yml'
-$workflowBlob = '2e9f62f176001b434313ead1dbff5619f19d4f51'
-$build = '1.0.0+34959cb3'
+$workflowBlob = 'd5182e28517ee1eae1cc4034ed8cc11e2bdb9b85'
+$build = '1.0.0+d6e81dd5'
+$previousBuild = '1.0.0+34959cb3'
 $packages = @(
     'Microsoft.NETCore.App.Runtime.win-x64'
     'Microsoft.AspNetCore.App.Runtime.win-x64'
@@ -19,6 +20,10 @@ $packages = @(
 )
 $result = [ordered]@{ status='failed'; stage='inventory'; installedVersion=$null; version=$null; releaseUtc=$null; verifiedUtc=$null }
 
+function Read-BridgeBuild($Directory) {
+    (Get-Item "$Directory\SMS_Bridge.dll").VersionInfo.ProductVersion
+}
+
 function Read-BridgeVersion($Directory) {
     $libs = (Get-Content -LiteralPath "$Directory\SMS_Bridge.deps.json" -Raw | ConvertFrom-Json).libraries.PSObject.Properties.Name
     $runtime = (Get-Content -LiteralPath "$Directory\SMS_Bridge.runtimeconfig.json" -Raw | ConvertFrom-Json).runtimeOptions
@@ -26,7 +31,7 @@ function Read-BridgeVersion($Directory) {
     if ($v -notmatch '^10\.0\.[0-9]{1,6}\z' -or $runtime.tfm -ne 'net10.0' -or
         $runtime.includedFrameworks.Count -ne 2 -or $runtime.includedFrameworks[1].version -ne $v -or
         $libs.Count -ne 5 -or 'SMS_Bridge/1.0.0' -notin $libs -or
-        (Get-Item "$Directory\SMS_Bridge.dll").VersionInfo.ProductVersion -ne $build) { throw 'Unsupported release' }
+        (Read-BridgeBuild $Directory) -notin $build,$previousBuild) { throw 'Unsupported release' }
     foreach ($i in 0..3) {
         $prefix = if ($i -lt 2) { 'runtimepack.' } else { '' }
         if ("$prefix$($packages[$i])/$v" -notin $libs) { throw 'Unexpected dependency' }
@@ -99,13 +104,19 @@ function Get-GitHub([string]$Path) {
     Get-PublicJson "$api/$Path"
 }
 
-function Get-TestedPackage($Directory, $Version) {
-    $result.stage = 'release'
-    $tag = "bridge-v$Version"
+function Get-BridgeRelease($Version) {
+    $tag = "bridge-d6e81dd-v$Version"
     $release = Get-GitHub "releases/tags/$tag"
     if ($release.tag_name -cne $tag -or !$release.immutable -or $release.draft -or $release.prerelease -or
-        $release.body -cnotmatch '^Bridge source 34959cb39637dad4f5688a9880cabb380493552f\. Workflow run (\d+)\.\s*$') { throw 'Release identity' }
-    $runId = $Matches[1]
+        $release.body -cnotmatch '^Bridge source d6e81dd58312cec9fe5a072932e500fd634bd708\. Workflow run (\d+)\.\s*$') { throw 'Release identity' }
+    return $release
+}
+
+function Get-TestedPackage($Directory, $Version) {
+    $result.stage = 'release'
+    $release = Get-BridgeRelease $Version
+    $tag = $release.tag_name
+    $runId = [regex]::Match($release.body,'Workflow run (\d+)').Groups[1].Value
     $run = Get-GitHub "actions/runs/$runId"
     $head = $run.head_sha
     if ($head -notmatch '^[a-f0-9]{40}$' -or $run.head_branch -ne 'master' -or
@@ -127,7 +138,7 @@ function Get-TestedPackage($Directory, $Version) {
     } finally {
         if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
     }
-    if ((Read-BridgeVersion $Directory) -ne $Version) { throw 'Package version' }
+    if ((Read-BridgeVersion $Directory) -ne $Version -or (Read-BridgeBuild $Directory) -ne $build) { throw 'Package version' }
 }
 
 function Assert-ServiceIdentity {
@@ -149,7 +160,7 @@ function Get-Health {
     if (!$key) { throw 'Missing key' }
     $options = @{ Headers=@{'X-API-Key'=$key}; TimeoutSec=8; MaximumRedirection=0; UseBasicParsing=$true }
     $url = 'http://127.0.0.1:5170/smsgateway'
-    if ((Invoke-RestMethod "$url/gateway-status" @options) -ne "Gateway is up and running. Build: $build") { throw 'Build mismatch' }
+    if ((Invoke-RestMethod "$url/gateway-status" @options) -ne "Gateway is up and running. Build: $(Read-BridgeBuild $root)") { throw 'Build mismatch' }
     Invoke-RestMethod "$url/phone-status" @options
 }
 
@@ -227,6 +238,7 @@ function Install-BridgePatch($Directory, $Version) {
         Assert-Drained
         [IO.Directory]::Move($root, "$root.pending")
         [IO.Directory]::Move($Directory, $root)
+        if ((Read-BridgeBuild $root) -ne $build) { throw 'Installed source mismatch' }
         Start-Bridge
         $result.stage = 'verify'
         Wait-Healthy $Version
@@ -253,11 +265,17 @@ function Invoke-BridgeSecurity {
     $result.version = $result.installedVersion
     $result.stage = 'discovery'
     Get-SecurityPlan $result.installedVersion
-    if ($result.version -eq $result.installedVersion) {
+    if ($result.version -eq $result.installedVersion -and (Read-BridgeBuild $root) -eq $build) {
         if (!(Get-Health).up) { throw 'Unhealthy service' }
         $result.verifiedUtc = [datetime]::UtcNow.ToString('o')
         $result.status = 'current'
         return
+    }
+    if (!$result.releaseUtc) {
+        $result.stage = 'release'
+        $published = (Get-BridgeRelease $result.version).published_at
+        if (!$published) { throw 'Missing publication time' }
+        $result.releaseUtc = ([datetimeoffset]$published).UtcDateTime.ToString('o')
     }
     if (!$Apply) {
         $result.status = 'available'
