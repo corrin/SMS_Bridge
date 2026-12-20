@@ -14,14 +14,10 @@ function Assert-Case($Condition, $Name) {
 }
 function Get-PublicJson($Uri) {
     switch -Wildcard ($Uri) {
-        '*/releases.json' { return @{releases=@(
-            @{'release-version'='10.0.16';security=$true},
-            @{'release-version'='10.0.17';security=$security},
-            @{'release-version'='10.0.18';security=$false})} }
-        '*/vulnerabilities/index.json' { return [pscustomobject]@{'@name'='base';'@id'='https://api.nuget.org/v3-vulnerabilities/base'} }
+    '*/vulnerabilities/index.json' { return [pscustomobject]@{'@name'='base';'@id'='https://api.nuget.org/v3-vulnerabilities/base'} }
         '*/v3-vulnerabilities/base' { return [pscustomobject]@{'system.serviceprocess.servicecontroller'=$advisory} }
         '*/10.0.17.json' { return @{published='2026-12-09T19:01:00Z';listed=$true} }
-        '*/index.json' { return @{versions=@('10.0.16','10.0.17','10.0.18')} }
+        '*/index.json' { return @{versions=$versions} }
         default { throw 'Unexpected request' }
     }
 }
@@ -33,17 +29,19 @@ function Start-Bridge { $script:starts++ }
 function Wait-Healthy($Version) {
     if ($Version -ne (Read-BridgeVersion $root) -or $Version -eq $broken) { throw 'Unhealthy' }
 }
-function Start-Sleep { }
 function Get-GitHub($Path) {
     switch -Wildcard ($Path) {
-        'commits/master' { return @{sha=('a'*40)} }
+        'releases/tags/*' {
+            $script:requests++
+            return @{tag_name='bridge-v10.0.17';immutable=$immutable;body='Bridge source 34959cb39637dad4f5688a9880cabb380493552f. Workflow run 12.'
+                assets=@(@{name='bridge.zip';digest="sha256:$digest"})}
+        }
         'contents/*' { return @{sha=$blob} }
-        '*/runs[?]*' { return @{workflow_runs=@([pscustomobject]@{head_sha=$head;path=$workflow;display_title="Bridge $id";event='workflow_dispatch';id=12;run_attempt=1;status='completed';conclusion='success'})} }
-        '*/artifacts' { return @{artifacts=@([pscustomobject]@{name="bridge-$id";id=13;digest="sha256:$digest"})} }
+        'actions/runs/12' { return @{head_sha=('a'*40);path=$workflow;head_branch='master';event='push';conclusion='success';head_repository=@{full_name='corrin/SMS_Bridge'}} }
+        'actions/runs/12/jobs' { return @{jobs=@(@{name="Publish $jobDigest";conclusion='success'})} }
         default { throw 'Unexpected GitHub path' }
     }
 }
-function Invoke-RestMethod { $script:dispatches++ }
 function Invoke-WebRequest { Copy-Item "$base\package.zip" $zip }
 function Run-Case {
     $result.status='failed'
@@ -53,31 +51,38 @@ function Run-Case {
     try { Invoke-BridgeSecurity } catch { $script:failure=$_.Exception.Message }
 }
 try {
-    $starts=$stops=$dispatches=0
-    $token='fake'
+    $starts=$stops=$requests=0
     $Apply=$false
-    $security=$false
+    $versions=@('10.0.16','11.0.0','10.0.17-preview.1')
     $advisory=$null
     Run-Case
-    Assert-Case ($result.status -eq 'current') 'routine updates ignored'
-    $advisory=@{versions='[10.0.0-rc.1, 10.0.17)'}
+    Assert-Case ($result.status -eq 'current' -and $result.verifiedUtc) 'verified current, preview and major ignored'
+    $versions+='10.0.17'
     Run-Case
-    Assert-Case ($result.status -eq 'available' -and $result.version -eq '10.0.17' -and $result.releaseUtc -and !$dispatches) 'transitive NuGet fix, discovery only'
+    Assert-Case ($result.status -eq 'available' -and $result.version -eq '10.0.17' -and $result.releaseUtc -and !$requests) 'routine servicing discovery'
+    $advisory=@{versions='[10.0.0-rc.1, 10.0.18)'}
+    Run-Case
+    Assert-Case ($failure -eq 'Target still affected') 'vulnerable servicing release'
     $advisory=$null
-    $security=$true
-    Run-Case
-    Assert-Case ($result.status -eq 'available' -and $result.version -eq '10.0.17') 'runtime security fix'
     $Apply=$true
+    $immutable=$false
+    Run-Case
+    Assert-Case ($failure -eq 'Release identity') 'mutable release'
+    $immutable=$true
     $blob='wrong'
     Run-Case
-    Assert-Case (!$dispatches -and $failure -eq 'Workflow identity') 'workflow pin'
+    Assert-Case ($failure -eq 'Workflow identity') 'workflow pin'
     $blob=$workflowBlob
     $digest='b'*64
+    $jobDigest='c'*64
+    Run-Case
+    Assert-Case ($failure -eq 'Unverified digest') 'mismatched publisher'
+    $jobDigest=$digest
     '10.0.17' | Set-Content "$base\version"
     Compress-Archive "$base\version" "$base\package.zip"
     Run-Case
     Assert-Case ($failure -eq 'Digest mismatch' -and !$stops) 'artifact digest'
-    $digest=(Get-FileHash "$base\package.zip").Hash
+    $jobDigest=$digest=(Get-FileHash "$base\package.zip").Hash.ToLowerInvariant()
     '[{"Delivery":{"Status":"Pending"}}]' | Set-Content $map
     Run-Case
     Assert-Case (!$stops -and $failure -eq 'Queue busy') 'persisted queue'
