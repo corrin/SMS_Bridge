@@ -1,0 +1,27 @@
+name: Bridge tests
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+permissions:
+  contents: read
+jobs:
+  tests:
+    name: Bridge full tests
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - shell: powershell
+        run: ./SMS_Bridge.Tests/security_update.Tests.ps1
+      - shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          '{"sdk":{"version":"10.0.100","rollForward":"latestFeature","allowPrerelease":false}}' | Set-Content global.json
+          dotnet test SMS_Bridge.Tests -c Release --logger 'trx;LogFileName=suite.trx' --results-directory ../results
+          [xml]$report = Get-Content ../results/suite.trx -Raw
+          if ([int]$report.TestRun.ResultSummary.Counters.passed -lt 69 -or [int]$report.TestRun.ResultSummary.Counters.notExecuted) { throw 'Incomplete test suite' }
+          dotnet publish SMS_Bridge.csproj -c Release -r win-x64 --self-contained true -o ../package -p:NuGetAuditMode=all '-warnaserror:NU1900,NU1901,NU1902,NU1903,NU1904,NU1905'

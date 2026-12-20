@@ -1,0 +1,13 @@
+version: 2
+updates:
+  - package-ecosystem: nuget
+    directory: /
+    schedule:
+      interval: daily
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      servicing:
+        patterns: ["Microsoft.Extensions.Hosting.WindowsServices", "Microsoft.AspNetCore.TestHost"]
+        update-types: ["patch"]
