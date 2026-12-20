@@ -10,7 +10,7 @@ using Xunit;
 
 namespace SMS_Bridge.Tests;
 
-public class PrincipleWebhookDedupeTests : IDisposable
+public partial class PrincipleWebhookDedupeTests : IDisposable
 {
     private const string Secret = "test-webhook-secret";
     private readonly string _storeDir = Path.Combine(Path.GetTempPath(), "sms-bridge-tests", Guid.NewGuid().ToString("N"));

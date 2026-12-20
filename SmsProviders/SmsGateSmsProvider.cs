@@ -18,6 +18,7 @@ public sealed class SmsGateSmsProvider : ISmsProvider
     private readonly ConcurrentDictionary<SmsBridgeId, MessageStatusRecord> _recent = new();
 
     private readonly TimeProvider _clock;
+    private readonly WebhookAudit _audit;
     private readonly DateTimeOffset _started;
     private DateTimeOffset? _lastReceivedSms;
     private readonly object _heartbeat = new();
@@ -27,6 +28,7 @@ public sealed class SmsGateSmsProvider : ISmsProvider
     public SmsGateSmsProvider(HttpClient http, Configuration settings, SmsReceivedHandler inbox, TimeProvider? clock = null)
     {
         _clock = clock ?? TimeProvider.System;
+        _audit = new WebhookAudit(_clock);
         _started = _lastPing = _clock.GetUtcNow();
         string Setting(string name) => settings.GetRequiredProviderSetting("SmsGate", name);
         _http = http;
@@ -110,9 +112,10 @@ public sealed class SmsGateSmsProvider : ISmsProvider
     {
         var timestamp = request.Headers["X-Timestamp"].ToString();
         var signature = request.Headers["X-Signature"].ToString();
-        if (!long.TryParse(timestamp, out var time) || Math.Abs((double)DateTimeOffset.UtcNow.ToUnixTimeSeconds() - time) > 300
-            || signature.Length != 64 || !signature.All(Uri.IsHexDigit))
-            return Results.Unauthorized();
+        if (!long.TryParse(timestamp, out var time) || Math.Abs((double)DateTimeOffset.UtcNow.ToUnixTimeSeconds() - time) > 300)
+            return _audit.Reject(request, "timestamp");
+        if (signature.Length != 64 || !signature.All(Uri.IsHexDigit))
+            return _audit.Reject(request, "signature_format");
 
         using var body = new MemoryStream();
         await request.Body.CopyToAsync(body, request.HttpContext.RequestAborted);
@@ -120,13 +123,13 @@ public sealed class SmsGateSmsProvider : ISmsProvider
         mac.AppendData(body.GetBuffer(), 0, (int)body.Length);
         mac.AppendData(Encoding.UTF8.GetBytes(timestamp));
         if (!CryptographicOperations.FixedTimeEquals(mac.GetHashAndReset(), Convert.FromHexString(signature)))
-            return Results.Unauthorized();
+            return _audit.Reject(request, "signature_mismatch");
 
         Envelope? hook;
         try { hook = JsonSerializer.Deserialize<Envelope>(body.GetBuffer().AsSpan(0, (int)body.Length), new JsonSerializerOptions(JsonSerializerDefaults.Web)); }
-        catch (JsonException) { return Results.BadRequest(); }
+        catch (JsonException) { return _audit.Reject(request, "invalid_json", authenticated: true); }
         if (hook?.Payload is not { } sms || string.IsNullOrWhiteSpace(hook.DeviceId) || string.IsNullOrWhiteSpace(hook.Id))
-            return Results.BadRequest();
+            return _audit.Reject(request, "invalid_envelope", authenticated: true);
         if (hook.Event == "system:ping" && sms.Health.ValueKind == JsonValueKind.Object)
         {
             lock (_heartbeat)
@@ -142,7 +145,7 @@ public sealed class SmsGateSmsProvider : ISmsProvider
             return Results.Ok();
         }
         if (hook.Event != "sms:received" || string.IsNullOrWhiteSpace(sms.Sender) || sms.Message == null || sms.ReceivedAt == default)
-            return Results.BadRequest();
+            return _audit.Reject(request, "invalid_event_or_payload", authenticated: true);
         lock (_heartbeat)
         {
             if (sms.ReceivedAt <= _clock.GetUtcNow().AddMinutes(1) &&
@@ -152,7 +155,16 @@ public sealed class SmsGateSmsProvider : ISmsProvider
         if (sms.Message.Trim().Equals("SMS-BRIDGE-HEARTBEAT", StringComparison.OrdinalIgnoreCase)) return Results.Ok();
 
         var id = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes(hook.DeviceId + "/" + hook.Id)).AsSpan(0, 16));
-        _inbox.ReceiveOnce(id, sms.Sender, sms.Message, sms.ReceivedAt.LocalDateTime);
+        try
+        {
+            _inbox.ReceiveOnce(id, sms.Sender, sms.Message, sms.ReceivedAt.LocalDateTime);
+        }
+        catch
+        {
+            Logger.LogError(SmsProviderType.SmsGate, "SmsGateWebhookFailed",
+                $"reason=inbox trace={request.HttpContext.TraceIdentifier}", new SmsBridgeId(id), new ProviderMessageId(id));
+            throw;
+        }
         return Results.Ok();
     }
 
