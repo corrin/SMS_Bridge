@@ -192,7 +192,18 @@ namespace SMS_Bridge.Services
                     PracticePhoneNumber: data.PracticePhoneNumber,
                     Delivery: new OutboundDelivery(OutboundSmsStatus.Pending)
                 );
-                var claimed = await _store.AddAsync(record);
+                bool claimed;
+                try
+                {
+                    claimed = await _store.AddAsync(record);
+                    if (claimed) _smsQueue.QueuePrinciple(record);
+                }
+                catch
+                {
+                    Logger.LogError(SmsProviderType.SmsGate, "PrincipleWebhookFailed",
+                        $"reason=outbound_handoff trace={request.HttpContext.TraceIdentifier}", smsBridgeId);
+                    throw;
+                }
                 if (!claimed)
                 {
                     Logger.LogInfo(
@@ -202,13 +213,6 @@ namespace SMS_Bridge.Services
                     );
                     return Results.Ok(new { status = "duplicate" });
                 }
-                else
-                {
-                    // Happy case handled below
-                }
-
-                _smsQueue.QueuePrinciple(record);
-
                 Logger.LogInfo(
                     provider: SmsProviderType.SmsGate,
                     eventType: "PrincipleOutboundSmsQueued",

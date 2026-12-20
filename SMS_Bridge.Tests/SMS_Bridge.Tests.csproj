@@ -18,6 +18,8 @@
 
 
   <ItemGroup>
+    <!-- Servicing builds run this suite against a pinned application checkout. -->
+    <Compile Remove="WebhookAuditTests.cs" Condition="!Exists('../Services/WebhookAudit.cs')" />
     <ProjectReference Include="..\SMS_Bridge.csproj" />
   </ItemGroup>
 

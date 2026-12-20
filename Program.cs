@@ -168,7 +168,7 @@ try
     var smsGatewayApi = app.MapGroup("/smsgateway");
 
     // Endpoint for sending SMS messages
-    smsGatewayApi.MapPost("/send-sms", (SendSmsRequest request, SmsQueueService smsQueueService) =>
+    smsGatewayApi.MapPost("/send-sms", (SendSmsRequest request, SmsQueueService smsQueueService, HttpContext context) =>
     {
         try
         {
@@ -221,6 +221,7 @@ try
         }
         catch (Exception ex)
         {
+            Logger.LogError(configuredProviderType, "DirectSmsQueueFailed", $"reason=queue trace={context.TraceIdentifier}");
             return Results.Problem("Failed to queue SMS for sending: " + ex.Message);
         }
     });

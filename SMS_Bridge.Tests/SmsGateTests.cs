@@ -12,7 +12,7 @@ using Xunit;
 
 namespace SMS_Bridge.Tests;
 
-public class SmsGateTests : IDisposable
+public partial class SmsGateTests : IDisposable
 {
     private readonly DirectoryInfo _dir = Directory.CreateTempSubdirectory();
     private readonly Phone _phone = new();
