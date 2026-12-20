@@ -1,0 +1,60 @@
+name: Compatible NuGet updates
+on:
+  workflow_run:
+    workflows: [Bridge tests]
+    types: [completed]
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  gate:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.actor.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      # Only read GitHub metadata and blobs. Never check out or execute PR code here.
+      - shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import base64, json, os, re, subprocess, sys
+          repo = os.environ['GITHUB_REPOSITORY']
+          run = json.load(open(os.environ['GITHUB_EVENT_PATH']))['workflow_run']
+          def api(path):
+              return json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/{path}']))
+          def require(ok):
+              if not ok:
+                  sys.exit('Outside the approved dependency-only policy')
+          require(run['path'] == '.github/workflows/ci.yml' and len(run['pull_requests']) == 1)
+          n = run['pull_requests'][0]['number']
+          pr = api(f'pulls/{n}')
+          sha = pr['head']['sha']
+          require(pr['state']=='open' and not pr['draft'] and pr['user']['login']=='dependabot[bot]')
+          require(pr['base']['ref']=='master' and pr['head']['repo']['full_name']==repo and sha==run['head_sha'])
+          require(pr['head']['ref'].startswith('dependabot/nuget/') and pr['commits']==1)
+          commit = api(f'commits/{sha}')
+          require(commit['author']['login']=='dependabot[bot]' and commit['commit']['verification']['verified'])
+          base = pr['base']['sha']
+          require([p['sha'] for p in commit['parents']] == [base])
+          allowed = {'SMS_Bridge.csproj','SMS_Bridge.Tests/SMS_Bridge.Tests.csproj'}
+          files = commit['files']
+          require(0 < len(files) == pr['changed_files'] <= 2)
+          rules = {'Microsoft.Extensions.Hosting.WindowsServices','Microsoft.AspNetCore.TestHost','Microsoft.NET.Test.Sdk','xunit','xunit.runner.visualstudio'}
+          pattern = re.compile(r'(<PackageReference Include="([^"]+)" Version=")(\d+\.\d+\.\d+)(" />)')
+          changes = 0
+          for f in files:
+              path = f['filename']
+              require(path in allowed and f['status']=='modified')
+              def read(ref):
+                  return base64.b64decode(api(f'contents/{path}?ref={ref}')['content']).decode()
+              a,b = read(base),read(sha)
+              require(a != b and pattern.sub(r'\1\4',a)==pattern.sub(r'\1\4',b))
+              for old,new in zip(pattern.findall(a),pattern.findall(b),strict=True):
+                  if old == new: continue
+                  name = old[1]
+                  x,y = [tuple(map(int,t[2].split('.'))) for t in (old,new)]
+                  require(name in rules and x < y and x[0]==y[0])
+                  if name.startswith(('Microsoft.Extensions.', 'Microsoft.AspNetCore.')):
+                      require(x[:2]==y[:2]==(10,0))
+                  changes += 1
+          require(changes)
+          subprocess.run(['gh','pr','merge',str(n),'--repo',repo,'--auto','--merge','--match-head-commit',sha],check=True)

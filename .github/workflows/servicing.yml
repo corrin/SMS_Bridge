@@ -1,0 +1,107 @@
+name: Public .NET servicing
+on:
+  schedule:
+    - cron: '3,13,23,33,43,53 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: ['.github/workflows/servicing.yml']
+  pull_request:
+    paths: ['.github/workflows/servicing.yml']
+permissions: {}
+concurrency:
+  group: servicing-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      patch: ${{ steps.check.outputs.patch }}
+    steps:
+      - id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          patch=$(curl --retry 2 -fsS https://api.nuget.org/v3-flatcontainer/microsoft.netcore.app.runtime.win-x64/index.json | jq -r '.versions[]' | grep -Ex '10\.0\.[0-9]+' | sort -V | tail -1)
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" > releases.json
+            if jq -e --arg tag "bridge-v$patch" 'any(.[]; .tag_name==$tag and .immutable and (.draft|not))' releases.json; then exit 0; fi
+          fi
+          echo "patch=$patch" >> "$GITHUB_OUTPUT"
+  package:
+    needs: plan
+    if: needs.plan.outputs.patch != ''
+    runs-on: windows-2025
+    timeout-minutes: 15
+    outputs:
+      digest: ${{ steps.bundle.outputs.digest }}
+    env:
+      PATCH: ${{ needs.plan.outputs.patch }}
+      SOURCE: 34959cb39637dad4f5688a9880cabb380493552f
+    steps:
+      - id: bundle
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:PATCH -notmatch '^10\.0\.\d+$' -or [version]$env:PATCH -lt [version]'10.0.16') { throw 'Patch' }
+          git init -q src
+          Set-Location src
+          git fetch --quiet --depth 1 https://github.com/corrin/SMS_Bridge.git $env:SOURCE $env:GITHUB_SHA
+          git checkout -q --detach $env:SOURCE
+          if ((git rev-parse HEAD) -ne $env:SOURCE) { throw 'Source mismatch' }
+          # Only the tests follow master. Production code stays on the approved release.
+          git restore --source=$env:GITHUB_SHA --worktree -- SMS_Bridge.Tests
+          '{"sdk":{"version":"10.0.100","rollForward":"latestFeature","allowPrerelease":false}}' | Set-Content global.json
+          foreach ($path in 'SMS_Bridge.csproj','SMS_Bridge.Tests/SMS_Bridge.Tests.csproj') {
+            $project = Get-Content $path -Raw
+            ($project -replace '(Hosting.WindowsServices|AspNetCore.TestHost)" Version="10\.0\.\d+"', ('$1" Version="' + $env:PATCH + '"')) | Set-Content $path
+          }
+          $feed = 'https://api.nuget.org/v3/index.json'
+          dotnet test SMS_Bridge.Tests -c Release "-p:RestoreSources=$feed" --logger 'trx;LogFileName=suite.trx' --results-directory ../results
+          [xml]$report = Get-Content ../results/suite.trx -Raw
+          if ([int]$report.TestRun.ResultSummary.Counters.passed -lt 69 -or [int]$report.TestRun.ResultSummary.Counters.notExecuted) { throw 'Tests incomplete' }
+          git clean -fdx -e global.json
+          git restore --worktree -- SMS_Bridge.Tests
+          dotnet publish SMS_Bridge.csproj -c Release -r win-x64 --self-contained true -o ../package --source $feed "-p:RuntimeFrameworkVersion=$env:PATCH" -p:NuGetAuditMode=all '-warnaserror:NU1900,NU1901,NU1902,NU1903,NU1904,NU1905'
+          $libs = (Get-Content ../package/SMS_Bridge.deps.json -Raw | ConvertFrom-Json).libraries.PSObject.Properties.Name
+          if ($libs.Count -ne 5 -or ($libs | Where-Object { $_ -ne 'SMS_Bridge/1.0.0' -and !$_.EndsWith("/$env:PATCH") })) { throw 'Dependency mismatch' }
+          $files = Get-ChildItem ../package -File | Where-Object { $_.Extension -in '.dll','.exe' -or $_.Name -in 'SMS_Bridge.runtimeconfig.json','SMS_Bridge.deps.json','appsettings.json' }
+          $config = Get-Content ../package/appsettings.json -Raw | ConvertFrom-Json
+          if ($config.BRIDGE_API_KEY -or $config.Principle.API_KEY -or $config.Principle.WEBHOOK_SECRET -or $config.Providers.SmsGate.Password -or $config.Providers.SmsGate.SigningKey) { throw 'Unsafe settings' }
+          Compress-Archive -LiteralPath $files.FullName -DestinationPath ../bridge.zip
+          "digest=$((Get-FileHash ../bridge.zip).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: bundle
+          path: bridge.zip
+          retention-days: 1
+          if-no-files-found: error
+  publish:
+    name: Publish ${{ needs.package.outputs.digest }}
+    needs: [plan, package]
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: bundle
+      - env:
+          DIGEST: ${{ needs.package.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          echo "$DIGEST  bridge.zip" | sha256sum -c -
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: bridge.zip
+          create-storage-record: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PATCH: ${{ needs.plan.outputs.patch }}
+        run: |
+          gh release create "bridge-v$PATCH" bridge.zip --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "SMS Bridge .NET $PATCH" --notes "Bridge source 34959cb39637dad4f5688a9880cabb380493552f. Workflow run $GITHUB_RUN_ID." --latest=false
