@@ -1,0 +1,56 @@
+name: Bridge security build
+run-name: Bridge ${{ inputs.request || 'validation' }}
+on:
+  pull_request:
+    paths:
+      - .github/workflows/bridge-security.yml
+      - Scripts/security_update.ps1
+  workflow_dispatch:
+    inputs:
+      request:
+        required: true
+        type: string
+      patch:
+        required: true
+        type: string
+
+permissions: {}
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      PATCH: ${{ inputs.patch || '10.0.16' }}
+      SOURCE: 34959cb39637dad4f5688a9880cabb380493552f
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - name: Build and test the pinned Windows release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:PATCH -cnotmatch '^10\.0\.[1-9][0-9]{0,5}\z' -or [version]$env:PATCH -lt [version]'10.0.16') { throw 'Invalid servicing version' }
+          git init -q src
+          Set-Location src
+          git fetch --quiet --depth 1 https://github.com/corrin/SMS_Bridge.git $env:SOURCE
+          git checkout -q --detach FETCH_HEAD
+          if ((git rev-parse HEAD) -ne $env:SOURCE) { throw 'Source mismatch' }
+          '{"sdk":{"version":"10.0.100","rollForward":"latestFeature","allowPrerelease":false}}' | Set-Content global.json
+          foreach ($path in 'SMS_Bridge.csproj','SMS_Bridge.Tests/SMS_Bridge.Tests.csproj') {
+            $project = Get-Content $path -Raw
+            $project.Replace('Version="10.0.16"', ('Version="' + $env:PATCH + '"')) | Set-Content $path
+          }
+          $feed = 'https://api.nuget.org/v3/index.json'
+          dotnet test SMS_Bridge.Tests -c Release "-p:RestoreSources=$feed" --logger 'trx;LogFileName=bridge.trx' --results-directory ../results
+          [xml]$report = Get-Content ../results/bridge.trx -Raw
+          if ([int]$report.TestRun.ResultSummary.Counters.passed -lt 64) { throw 'Test suite incomplete' }
+          dotnet publish SMS_Bridge.csproj -c Release -r win-x64 --self-contained true -o ../package --source $feed "-p:RuntimeFrameworkVersion=$env:PATCH" -p:NuGetAuditMode=all -warnaserror:NU1900,NU1901,NU1902,NU1903,NU1904,NU1905
+          $libs = (Get-Content ../package/SMS_Bridge.deps.json -Raw | ConvertFrom-Json).libraries.PSObject.Properties.Name
+          if ($libs.Count -ne 5 -or ($libs | Where-Object { $_ -ne 'SMS_Bridge/1.0.0' -and !$_.EndsWith("/$env:PATCH") })) { throw 'Dependency mismatch' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: bridge-${{ inputs.request }}
+          path: package/
+          if-no-files-found: error
+          retention-days: 1
