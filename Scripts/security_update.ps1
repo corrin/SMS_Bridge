@@ -34,6 +34,9 @@ function Read-BridgeVersion($Directory) {
     foreach ($file in 'SMS_Bridge.exe','coreclr.dll','Microsoft.AspNetCore.dll','Microsoft.Extensions.Hosting.WindowsServices.dll','System.ServiceProcess.ServiceController.dll') {
         if (!(Test-Path -LiteralPath "$Directory\$file" -PathType Leaf)) { throw 'Incomplete service' }
     }
+    foreach ($file in 'System.Private.CoreLib.dll','Microsoft.AspNetCore.dll','Microsoft.Extensions.Hosting.WindowsServices.dll','System.ServiceProcess.ServiceController.dll') {
+        if (((Get-Item "$Directory\$file").VersionInfo.ProductVersion -split '[+-]')[0] -ne $v) { throw 'Assembly version mismatch' }
+    }
     return $v
 }
 
@@ -218,6 +221,7 @@ function Restore-Bridge {
     }
     Start-Bridge
     Wait-Healthy $previous
+    if (Test-Path -LiteralPath "$root.switch") { Remove-Item -LiteralPath "$root.switch" }
     $result.installedVersion = $previous
     $result.status = 'rolled_back'
 }
@@ -228,6 +232,7 @@ function Install-BridgePatch($Directory, $Version) {
     Assert-Drained
     if ((Read-BridgeVersion $root) -ne $result.installedVersion -or (Test-Path -LiteralPath "$root.pending")) { throw 'State changed' }
     $result.stage = 'swap'
+    [IO.File]::WriteAllText("$root.switch", $Version)
     try {
         Stop-Bridge
         Assert-Drained
@@ -237,6 +242,7 @@ function Install-BridgePatch($Directory, $Version) {
         $result.stage = 'verify'
         Wait-Healthy $Version
         [IO.Directory]::Move("$root.pending", "$root.backup.$([guid]::NewGuid().ToString('N'))")
+        Remove-Item -LiteralPath "$root.switch"
         $result.installedVersion = $Version
         $result.verifiedUtc = [datetime]::UtcNow.ToString('o')
         $result.status = 'verified'
@@ -247,12 +253,13 @@ function Install-BridgePatch($Directory, $Version) {
 }
 
 function Invoke-BridgeSecurity {
-    $null = Assert-ServiceIdentity
-    if (Test-Path -LiteralPath "$root.pending") {
+    $service = Assert-ServiceIdentity
+    if ((Test-Path -LiteralPath "$root.pending") -or (Test-Path -LiteralPath "$root.switch")) {
         $result.stage = 'interrupted'
         if ($Apply) { Restore-Bridge }
         return
     }
+    if ($service.State -ne 'Running') { throw 'Service not running' }
     $result.installedVersion = Read-BridgeVersion $root
     $result.version = $result.installedVersion
     $result.stage = 'discovery'
@@ -267,8 +274,14 @@ function Invoke-BridgeSecurity {
     }
     $result.stage = 'dispatch'
     $dir = "$root.stage.$([guid]::NewGuid().ToString('N'))"
-    Get-TestedPackage $dir $result.version
-    Install-BridgePatch $dir $result.version
+    try {
+        Get-TestedPackage $dir $result.version
+        Install-BridgePatch $dir $result.version
+    } finally {
+        if ((Test-Path -LiteralPath $dir) -and [IO.Path]::GetFullPath($dir).StartsWith("$root.stage.")) {
+            Remove-Item -LiteralPath $dir -Recurse -Force
+        }
+    }
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
