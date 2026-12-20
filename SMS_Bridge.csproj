@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk.Web">
 
   <PropertyGroup>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <InvariantGlobalization>true</InvariantGlobalization>
@@ -36,10 +36,10 @@
   <ItemGroup>
     <Compile Remove="SMS_Bridge.Tests/**" />
     <Content Remove="SMS_Bridge.Tests/**" />
-    <Content Remove="smsgate.json;install-settings.json" />
+    <Content Remove="smsgate.json;install-settings.json;publish/**" />
     <None Remove="SMS_Bridge.Tests/**" />
   </ItemGroup>
 
-  <ItemGroup><PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="9.0.0" /></ItemGroup>
+  <ItemGroup><PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.16" /></ItemGroup>
 
 </Project>
