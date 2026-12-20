@@ -15,6 +15,8 @@ public class PrincipleWebhookDedupeTests : IDisposable
     private const string Secret = "test-webhook-secret";
     private readonly string _storeDir = Path.Combine(Path.GetTempPath(), "sms-bridge-tests", Guid.NewGuid().ToString("N"));
     private readonly PrincipleWebhookService _webhook;
+    private readonly PrincipleOutboundSmsStore _store;
+    private readonly OfflineHandler _http = new();
 
     public PrincipleWebhookDedupeTests()
     {
@@ -28,13 +30,13 @@ public class PrincipleWebhookDedupeTests : IDisposable
         }).Build();
         var fileConfig = new SMS_Bridge.Services.Configuration(config);
         var health = new BridgeHealth();
-        var principleApi = new PrincipleApiClient(new HttpClient(), config, fileConfig);
-        var store = new PrincipleOutboundSmsStore(config, _storeDir);
+        var principleApi = new PrincipleApiClient(new HttpClient(_http), config, fileConfig);
+        _store = new PrincipleOutboundSmsStore(config, _storeDir);
         _webhook = new PrincipleWebhookService(
             fileConfig,
             principleApi,
-            store,
-            new SmsQueueService(new NoSendProvider(), config, health, store, principleApi, TimeProvider.System),
+            _store,
+            new SmsQueueService(new NoSendProvider(), config, health, _store, principleApi, TimeProvider.System),
             health);
     }
 
@@ -43,15 +45,69 @@ public class PrincipleWebhookDedupeTests : IDisposable
         if (Directory.Exists(_storeDir)) Directory.Delete(_storeDir, recursive: true);
     }
 
-    [Fact]
-    public async Task Concurrent_retries_of_one_message_queue_it_once()
-    {
-        var body = $$$"""
+    private static string PendingMessage() => $$$"""
             {"eventType":"message.created","timestamp":"2026-11-09T09:00:00Z","data":{
               "id":"msg-{{{Guid.NewGuid():N}}}","body":"Appointment reminder","direction":"outbound","status":"pending",
               "patientId":"p1","practiceId":"pr1","patientPhoneNumber":"+6421000000","practicePhoneNumber":"+6421999999"}}
             """;
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Missing_headers_reject_before_queueing(bool omitSignature, bool omitTimestamp)
+    {
+        var body = PendingMessage();
+        var request = SignedRequest(body);
+        if (omitSignature) request.Headers.Remove("X-Principle-Signature");
+        if (omitTimestamp) request.Headers.Remove("X-Principle-Timestamp");
+
+        var result = await _webhook.HandleAsync(request);
+        Assert.Equal(401, Assert.IsAssignableFrom<IStatusCodeHttpResult>(result).StatusCode);
+        await AssertUnclaimedAsync(body);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Invalid_signature_rejects_before_queueing(bool changeBody)
+    {
+        var body = PendingMessage();
+        var request = SignedRequest(body);
+        if (changeBody)
+            request.Body = new MemoryStream(Encoding.UTF8.GetBytes(body.Replace("Appointment reminder", "Changed")));
+        else
+            request.Headers["X-Principle-Signature"] = new string('0', 64);
+
+        var result = await _webhook.HandleAsync(request);
+        Assert.Equal(400, Assert.IsAssignableFrom<IStatusCodeHttpResult>(result).StatusCode);
+        Assert.Equal("Invalid Principle webhook signature", Assert.IsAssignableFrom<IValueHttpResult>(result).Value);
+        await AssertUnclaimedAsync(body);
+    }
+
+    private async Task AssertUnclaimedAsync(string body)
+    {
+        Assert.Empty(await _store.UnfinishedAsync());
+        Assert.Equal("queued", Status(await _webhook.HandleAsync(SignedRequest(body))));
+        Assert.Equal("duplicate", Status(await _webhook.HandleAsync(SignedRequest(body))));
+        Assert.Equal(0, _http.Calls);
+    }
+
+    private sealed class OfflineHandler : HttpMessageHandler
+    {
+        public int Calls;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Interlocked.Increment(ref Calls);
+            throw new InvalidOperationException("Unexpected Principle API call");
+        }
+    }
+
+    [Fact]
+    public async Task Concurrent_retries_of_one_message_queue_it_once()
+    {
+        var body = PendingMessage();
         using var start = new ManualResetEventSlim();
         var retries = Enumerable.Range(0, 10).Select(_ => Task.Run(async () =>
         {
