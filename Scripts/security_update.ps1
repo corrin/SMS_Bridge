@@ -8,8 +8,8 @@ $WarningPreference = 'SilentlyContinue'
 $root = 'C:\Program Files\SMS_Bridge_Service'
 $data = 'C:\ProgramData\SMS_Bridge'
 $api = 'https://api.github.com/repos/corrin/SMS_Bridge'
-$workflow = '.github/workflows/bridge-security.yml'
-$workflowBlob = '62c7c360fdd5c65cd7157a31cfdde5022a09b88a'
+$workflow = '.github/workflows/servicing.yml'
+$workflowBlob = '2e9f62f176001b434313ead1dbff5619f19d4f51'
 $build = '1.0.0+34959cb3'
 $packages = @(
     'Microsoft.NETCore.App.Runtime.win-x64'
@@ -62,11 +62,10 @@ function Test-Affected([version]$Version, [string]$Range) {
 }
 
 function Get-SecurityPlan([version]$Installed) {
-    $releases = (Get-PublicJson 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json').releases
-    $stable = @($releases | Where-Object { $_.'release-version' -match '^10\.0\.\d+$' })
-    if ($Installed.ToString() -notin $stable.'release-version') { throw 'Runtime feed incomplete' }
-    $fixes = @($stable | Where-Object { $_.security -eq $true -and [version]$_.'release-version' -gt $Installed } |
-        ForEach-Object { [version]$_.'release-version' })
+    $versions = (Get-PublicJson 'https://api.nuget.org/v3-flatcontainer/microsoft.netcore.app.runtime.win-x64/index.json').versions
+    if ($Installed.ToString() -notin $versions) { throw 'Runtime feed incomplete' }
+    $fixes = @($versions | Where-Object { $_ -match '^10\.0\.\d+$' -and [version]$_ -gt $Installed } |
+        ForEach-Object { [version]$_ })
     $pages = Get-PublicJson 'https://api.nuget.org/v3/vulnerabilities/index.json'
     if ('base' -notin $pages.'@name') { throw 'Advisory index incomplete' }
     $ranges = @()
@@ -81,11 +80,7 @@ function Get-SecurityPlan([version]$Installed) {
     $ranges = @($ranges | Sort-Object -Unique)
     foreach ($range in $ranges) {
         if (!(Test-Affected $Installed $range)) { continue }
-        if (!$versions) { $versions = (Get-PublicJson 'https://api.nuget.org/v3-flatcontainer/microsoft.netcore.app.runtime.win-x64/index.json').versions }
-        $fixedVersion = $versions | Where-Object { $_ -match '^10\.0\.\d+$' -and [version]$_ -gt $Installed -and !(Test-Affected $_ $range) } |
-            ForEach-Object { [version]$_ } | Sort-Object | Select-Object -First 1
-        if (!$fixedVersion) { throw 'No servicing fix available' }
-        $fixes += $fixedVersion
+        if (!$fixes.Count) { throw 'No servicing fix available' }
     }
     if (!$fixes.Count) { return }
     $sorted = @($fixes | Sort-Object -Unique)
@@ -101,38 +96,32 @@ function Get-SecurityPlan([version]$Installed) {
 }
 
 function Get-GitHub([string]$Path) {
-    Invoke-RestMethod -UseBasicParsing -Uri "$api/$Path" -Headers $auth -MaximumRedirection 0 -TimeoutSec 25
+    Get-PublicJson "$api/$Path"
 }
 
 function Get-TestedPackage($Directory, $Version) {
-    if (!$token) { throw 'Actions token absent' }
-    $auth = @{Authorization="Bearer $token"; 'User-Agent'='SMS-Bridge-Security'}
-    $head = (Get-GitHub 'commits/master').sha
-    if ($head -notmatch '^[a-f0-9]{40}$' -or (Get-GitHub "contents/${workflow}?ref=$head").sha -ne $workflowBlob) { throw 'Workflow identity' }
-    $id = [guid]::NewGuid().ToString('N')
-    $body = @{ref='master'; inputs=@{request=$id; patch=$Version}} | ConvertTo-Json -Compress
-    $endpoint = 'actions/workflows/bridge-security.yml'
-    $null = Invoke-RestMethod -UseBasicParsing -Uri "$api/$endpoint/dispatches" -Headers $auth -Method Post -Body $body -ContentType 'application/json' -MaximumRedirection 0 -TimeoutSec 25
-    $result.stage = 'ci'
-    $deadline = [datetime]::UtcNow.AddMinutes(18)
-    do {
-        Start-Sleep -Seconds 15
-        $runs = (Get-GitHub "$endpoint/runs?event=workflow_dispatch&branch=master&head_sha=$head&per_page=50").workflow_runs
-        $run = @($runs | Where-Object { $_.display_title -ceq "Bridge $id" })
-        if ($run.Count -gt 1) { throw 'Ambiguous run' }
-        if ($run.Count -eq 1 -and $run[0].status -eq 'completed') { break }
-    } while ([datetime]::UtcNow -lt $deadline)
-    $run = $run[0]
-    if ($run.conclusion -ne 'success' -or $run.head_sha -ne $head -or $run.path -ne $workflow -or
-        $run.event -ne 'workflow_dispatch' -or $run.run_attempt -ne 1 -or $run.id -notmatch '^\d+$') { throw 'CI failed' }
+    $result.stage = 'release'
+    $tag = "bridge-v$Version"
+    $release = Get-GitHub "releases/tags/$tag"
+    if ($release.tag_name -cne $tag -or !$release.immutable -or $release.draft -or $release.prerelease -or
+        $release.body -cnotmatch '^Bridge source 34959cb39637dad4f5688a9880cabb380493552f\. Workflow run (\d+)\.\s*$') { throw 'Release identity' }
+    $runId = $Matches[1]
+    $run = Get-GitHub "actions/runs/$runId"
+    $head = $run.head_sha
+    if ($head -notmatch '^[a-f0-9]{40}$' -or $run.head_branch -ne 'master' -or
+        $run.event -notin 'schedule','push','workflow_dispatch' -or $run.conclusion -ne 'success' -or
+        $run.path -ne $workflow -or $run.head_repository.full_name -ne 'corrin/SMS_Bridge' -or
+        (Get-GitHub "contents/${workflow}?ref=$head").sha -ne $workflowBlob) { throw 'Workflow identity' }
+    $asset = @($release.assets | Where-Object { $_.name -ceq 'bridge.zip' })
+    if ($asset.Count -ne 1 -or $asset[0].digest -cnotmatch '^sha256:([a-f0-9]{64})$') { throw 'Asset identity' }
+    $digest = $Matches[1]
+    $jobs = (Get-GitHub "actions/runs/$runId/jobs").jobs
+    if (!($jobs | Where-Object { $_.name -ceq "Publish $digest" -and $_.conclusion -eq 'success' })) { throw 'Unverified digest' }
     $result.stage = 'artifact'
-    $artifact = @((Get-GitHub "actions/runs/$($run.id)/artifacts").artifacts | Where-Object { $_.name -ceq "bridge-$id" })
-    if ($artifact.Count -ne 1 -or $artifact[0].expired -or $artifact[0].id -notmatch '^\d+$' -or
-        $artifact[0].digest -notmatch '^sha256:[0-9a-f]{64}$') { throw 'Artifact identity' }
     $zip = "$Directory.zip"
     try {
-        Invoke-WebRequest -UseBasicParsing -Uri "$api/actions/artifacts/$($artifact[0].id)/zip" -Headers $auth -OutFile $zip -TimeoutSec 120
-        if ("sha256:$((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash)" -ne $artifact[0].digest) { throw 'Digest mismatch' }
+        Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/corrin/SMS_Bridge/releases/download/$tag/bridge.zip" -OutFile $zip -TimeoutSec 300
+        if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $digest) { throw 'Digest mismatch' }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [IO.Compression.ZipFile]::ExtractToDirectory($zip, $Directory)
     } finally {
@@ -265,6 +254,8 @@ function Invoke-BridgeSecurity {
     $result.stage = 'discovery'
     Get-SecurityPlan $result.installedVersion
     if ($result.version -eq $result.installedVersion) {
+        if (!(Get-Health).up) { throw 'Unhealthy service' }
+        $result.verifiedUtc = [datetime]::UtcNow.ToString('o')
         $result.status = 'current'
         return
     }
@@ -272,7 +263,6 @@ function Invoke-BridgeSecurity {
         $result.status = 'available'
         return
     }
-    $result.stage = 'dispatch'
     $dir = "$root.stage.$([guid]::NewGuid().ToString('N'))"
     try {
         Get-TestedPackage $dir $result.version
@@ -285,8 +275,6 @@ function Invoke-BridgeSecurity {
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
-    $token = $env:SMS_BRIDGE_ACTIONS_TOKEN
-    $env:SMS_BRIDGE_ACTIONS_TOKEN = $null
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         Invoke-BridgeSecurity
