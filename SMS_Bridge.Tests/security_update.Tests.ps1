@@ -27,7 +27,7 @@ function Read-BridgeBuild($Directory) {
     if (Test-Path "$Directory\legacy") { return $previousBuild }
     return $build
 }
-function Get-Health { @{up=$true} }
+function Get-Health { if ($script:health) { return $script:health }; @{up=$true;operationalUp=$true;detail='Last ping 12s ago'} }
 function Stop-Bridge { $script:stops++ }
 function Start-Bridge { $script:starts++ }
 function Wait-Healthy($Version) {
@@ -37,7 +37,7 @@ function Get-GitHub($Path) {
     switch -Wildcard ($Path) {
         'releases/tags/*' {
             $script:requests++
-            return @{tag_name="bridge-d6e81dd-v$Version";immutable=$immutable;published_at='2026-12-21T01:00:00Z';body='Bridge source d6e81dd58312cec9fe5a072932e500fd634bd708. Workflow run 12.'
+            return @{tag_name="bridge-f00edc8-v$Version";immutable=$immutable;published_at='2026-12-21T01:00:00Z';body='Bridge source f00edc858f8bd66dcf4afd8cc07cae802f668957. Workflow run 12.'
                 assets=@(@{name='bridge.zip';digest="sha256:$digest"})}
         }
         'contents/*' { return @{sha=$blob} }
@@ -83,7 +83,8 @@ try {
     Assert-Case ($failure -eq 'Unverified digest') 'mismatched publisher'
     $jobDigest=$digest
     '10.0.17' | Set-Content "$base\version"
-    Compress-Archive "$base\version" "$base\package.zip"
+    '{"SmsSettings":{"Provider":"SmsGate"}}' | Set-Content "$base\appsettings.json"
+    Compress-Archive "$base\version","$base\appsettings.json" "$base\package.zip"
     Run-Case
     Assert-Case ($failure -eq 'Digest mismatch' -and !$stops) 'artifact digest'
     $jobDigest=$digest=(Get-FileHash "$base\package.zip").Hash.ToLowerInvariant()
@@ -109,14 +110,60 @@ try {
     Run-Case
     Assert-Case ($result.status -eq 'available' -and $result.releaseUtc -and $result.installedVersion -eq $result.version) 'source-only update'
     $Apply=$true
+    $settings = "$data\install-settings.json"
+    $stage = "$data\install-settings.review.json"
+    '{"BRIDGE_API_KEY":"synthetic","Hosting":{},"Principle":{}}' | Set-Content $settings
+    $original = (Get-FileHash $settings).Hash
+    @{ SMS_REVIEW_KEY=('a'*64) } | ConvertTo-Json | Set-Content $stage
+    $one = @{ PrincipleMessageId='first'; SmsBridgeId=[guid]::NewGuid().ToString()
+        Delivery=@{Status=1; GatewayAttempt=0; SentAt=[datetimeoffset]::UtcNow.AddMinutes(-20).ToString('o')} }
+    $two = @{ PrincipleMessageId='second'; SmsBridgeId=[guid]::NewGuid().ToString()
+        Delivery=@{Status='AwaitingResult'; GatewayAttempt=2; SentAt=[datetimeoffset]::UtcNow.AddMinutes(-18).ToString('o')} }
+    $before = $stops
+    $warning = 'Last ping 22s ago, last incoming SMS Mon 13:55, texts: 2 SMS awaiting confirmation over 15 minutes. Check handset before resending'
+    $health = @{up=$false;detail=$warning}
+    foreach ($bad in @(@{Status=1;GatewayAttempt=1;SentAt=[datetimeoffset]::UtcNow.ToString('o')},
+                       @{Status=1;SentAt=$one.Delivery.SentAt},@{Status=1;GatewayAttempt=1},@{Status=0})) {
+        @($one,(@{PrincipleMessageId='second';SmsBridgeId=$two.SmsBridgeId;Delivery=$bad})) | ConvertTo-Json -Depth 5 | Set-Content $map
+        Run-Case
+        Assert-Case ($failure -eq 'Queue busy' -and $stops -eq $before) 'active or ambiguous attempt'
+    }
+    @($one,$two) | ConvertTo-Json -Depth 5 | Set-Content $map
+    $mapHash = (Get-FileHash $map).Hash
+    foreach ($bad in $warning.Replace('22s','600s'),$warning.Replace('2 SMS','3 SMS'),$warning.Replace('texts:', 'bridge: stuck, texts:')) {
+        $health.detail=$bad
+        Run-Case
+        Assert-Case ($failure -eq 'Unhealthy service' -and $stops -eq $before) 'legacy outage or direct send'
+    }
+    $health.detail=$warning
+    [IO.Directory]::Move($root,"$root.pending")
+    Enable-StagedReview
+    Assert-Case ((Test-Path "$settings.pending") -and (Get-FileHash $settings).Hash -ne $original) 'settings activated'
+    Run-Case
+    Assert-Case ($result.status -eq 'rolled_back' -and (Get-FileHash $settings).Hash -eq $original) 'interrupted settings swap'
     $broken='10.0.17'
     Run-Case
     Assert-Case ($result.status -eq 'rolled_back' -and (Read-BridgeBuild $root) -eq $previousBuild) 'old source restored on failure'
+    Assert-Case ((Get-FileHash $settings).Hash -eq $original -and (Test-Path $stage)) 'original settings restored'
     $broken=$null
     Run-Case
     Assert-Case ($result.status -eq 'verified') 'source-only installation'
+    Assert-Case (!(Test-Path $stage) -and !(Test-Path "$settings.pending") -and ((Get-Content $settings -Raw | ConvertFrom-Json).SMS_REVIEW_KEY -eq ('a'*64))) 'one restart settings migration'
+    Assert-Case ((Get-FileHash $map).Hash -eq $mapHash) 'both overdue attempts unchanged without later send or review'
+    $health=@{up=$false;operationalUp=$false}
+    Run-Case
+    Assert-Case ($failure -eq 'Unhealthy service') 'real operational outage'
+    $health.operationalUp=$true
     Run-Case
     Assert-Case ($result.status -eq 'current' -and (Read-BridgeBuild $root) -eq $build) 'source upgrade with unchanged runtime'
+    $health.detail = 'Waiting for first gateway ping'
+    $before = $stops
+    try { Install-BridgePatch 'unused' '10.0.17' } catch { $failure = $_.Exception.Message }
+    Assert-Case ($failure -eq 'Unhealthy service' -and $before -eq $stops) 'no restart without signed ping'
+    $health.detail = $warning
+    $failure = $null
+    Assert-Drained
+    Assert-Case ((Test-PhoneHealth $health) -and (Get-FileHash $map).Hash -eq $mapHash) 'routine preflight with overdue attempts'
 } finally {
     if ([IO.Path]::GetFullPath($base).StartsWith((Join-Path $env:TEMP 'bridge-test-'))) {
         Remove-Item -LiteralPath $base -Recurse -Force

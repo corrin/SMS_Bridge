@@ -9,9 +9,9 @@ $root = 'C:\Program Files\SMS_Bridge_Service'
 $data = 'C:\ProgramData\SMS_Bridge'
 $api = 'https://api.github.com/repos/corrin/SMS_Bridge'
 $workflow = '.github/workflows/servicing.yml'
-$workflowBlob = 'd5182e28517ee1eae1cc4034ed8cc11e2bdb9b85'
-$build = '1.0.0+d6e81dd5'
-$previousBuild = '1.0.0+34959cb3'
+$workflowBlob = 'cc51b9ac87d63e02e9ded464ad8f8b2acf28f6b7'
+$build = '1.0.0+f00edc85'
+$previousBuild = '1.0.0+d6e81dd5'
 $packages = @(
     'Microsoft.NETCore.App.Runtime.win-x64'
     'Microsoft.AspNetCore.App.Runtime.win-x64'
@@ -105,10 +105,10 @@ function Get-GitHub([string]$Path) {
 }
 
 function Get-BridgeRelease($Version) {
-    $tag = "bridge-d6e81dd-v$Version"
+    $tag = "bridge-f00edc8-v$Version"
     $release = Get-GitHub "releases/tags/$tag"
     if ($release.tag_name -cne $tag -or !$release.immutable -or $release.draft -or $release.prerelease -or
-        $release.body -cnotmatch '^Bridge source d6e81dd58312cec9fe5a072932e500fd634bd708\. Workflow run (\d+)\.\s*$') { throw 'Release identity' }
+        $release.body -cnotmatch '^Bridge source f00edc858f8bd66dcf4afd8cc07cae802f668957\. Workflow run (\d+)\.\s*$') { throw 'Release identity' }
     return $release
 }
 
@@ -156,7 +156,13 @@ function Get-Health {
     if (!$listeners.Count -or ($listeners | Where-Object { $_.OwningProcess -ne $svc.ProcessId -or $_.LocalAddress -notin '127.0.0.1','::1' })) {
         throw 'Unexpected listener'
     }
-    $key = (Get-Content -LiteralPath "$data\install-settings.json" -Raw | ConvertFrom-Json).BRIDGE_API_KEY
+    $settings = [IO.File]::ReadAllText("$data\install-settings.json") | ConvertFrom-Json
+    if ($settings.SMS_REVIEW_KEY) {
+        $private = @(Get-NetTCPConnection -State Listen -LocalPort 5171)
+        if ($private.Count -ne 1 -or $private[0].LocalAddress -ne '127.0.0.1' -or
+            $private[0].OwningProcess -ne $svc.ProcessId) { throw 'Unexpected review listener' }
+    }
+    $key = $settings.BRIDGE_API_KEY
     if (!$key) { throw 'Missing key' }
     $options = @{ Headers=@{'X-API-Key'=$key}; TimeoutSec=8; MaximumRedirection=0; UseBasicParsing=$true }
     $url = 'http://127.0.0.1:5170/smsgateway'
@@ -164,12 +170,68 @@ function Get-Health {
     Invoke-RestMethod "$url/phone-status" @options
 }
 
-function Assert-Drained {
+function Get-OverdueCount {
     $map = Join-Path $data "msg_guids\$($env:COMPUTERNAME)_principle_sms_map.json"
-    if (Test-Path -LiteralPath $map) {
-        $records = Get-Content -LiteralPath $map -Raw | ConvertFrom-Json
-        if ($records | Where-Object { $_.Delivery -and $_.Delivery.Status -in 0,1,'Pending','AwaitingResult' }) { throw 'Queue busy' }
+    if (!(Test-Path -LiteralPath $map)) { return 0 }
+    $json = [IO.File]::ReadAllText($map)
+    if ($json -notmatch '^\s*\[') { throw 'Invalid queue' }
+    $ids = @{}
+    $messages = @{}
+    $count = 0
+    foreach ($r in ($json | ConvertFrom-Json)) {
+        $d = $r.Delivery
+        if ($null -eq $d -or $d.Status -in 2,3,'Sent','Failed') { continue }
+        if ($d.Status -notin 1,'AwaitingResult' -or !$r.PrincipleMessageId -or $messages.ContainsKey($r.PrincipleMessageId) -or
+            $r.SmsBridgeId -notmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' -or
+            [guid]$r.SmsBridgeId -eq [guid]::Empty -or $ids.ContainsKey($r.SmsBridgeId) -or
+            ($d.GatewayAttempt -isnot [int] -and $d.GatewayAttempt -isnot [long]) -or
+            $d.GatewayAttempt -lt 0 -or $d.GatewayAttempt -gt [int]::MaxValue -or
+            $d.FinishedAt -or $d.PrincipleReported -or $d.SentAt -notmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$' -or
+            [datetimeoffset]$d.SentAt -gt [datetimeoffset]::UtcNow.AddMinutes(-15)) { throw 'Queue busy' }
+        $ids[$r.SmsBridgeId] = $true
+        $messages[$r.PrincipleMessageId] = $true
+        $count++
     }
+    if ($count) {
+        if (([IO.File]::ReadAllText("$root\appsettings.json") | ConvertFrom-Json).SmsSettings.Provider -ne 'SmsGate') { throw 'Unsupported provider' }
+        foreach ($name in 'install-settings.json','smsgate.json') {
+            if (Test-Path -LiteralPath "$data\$name") {
+                $override = ([IO.File]::ReadAllText("$data\$name") | ConvertFrom-Json).SmsSettings.Provider
+                if ($null -ne $override -and $override -ne 'SmsGate') { throw 'Unsupported provider' }
+            }
+        }
+    }
+    return $count
+}
+
+function Test-PhoneHealth($Phone) {
+    if ((Read-BridgeBuild $root) -eq $build) {
+        return ($Phone.operationalUp -is [bool] -and $Phone.operationalUp)
+    }
+    if ($Phone.up -isnot [bool]) { return $false }
+    if ($Phone.up) { return $true }
+    # The legacy status combines a healthy signed ping and overdue lookups into one warning.
+    if ($Phone.detail -cnotmatch '^Last ping ([0-9]{1,3})s ago, (?:last incoming SMS [A-Za-z]{3} \d\d:\d\d|waiting for first incoming SMS), texts: ([1-9]\d*) SMS awaiting confirmation over 15 minutes\. Check handset before resending\z') { return $false }
+    return ([int]$Matches[1] -lt 600 -and [int]$Matches[2] -eq (Get-OverdueCount))
+}
+
+function Enable-StagedReview {
+    $stage = "$data\install-settings.review.json"
+    if (!(Test-Path -LiteralPath $stage)) { return }
+    $settings = "$data\install-settings.json"
+    $raw = [IO.File]::ReadAllText($settings)
+    $config = $raw | ConvertFrom-Json
+    $extra = [IO.File]::ReadAllText($stage) | ConvertFrom-Json
+    if ($extra.SMS_REVIEW_KEY -isnot [string] -or @($extra.PSObject.Properties).Count -ne 1 -or $extra.SMS_REVIEW_KEY -cnotmatch '^[a-fA-F0-9]{32,128}\z' -or
+        $extra.SMS_REVIEW_KEY -eq $config.BRIDGE_API_KEY -or $config.PSObject.Properties['SMS_REVIEW_KEY']) { throw 'Invalid review settings' }
+    $candidate = $raw.Insert($raw.IndexOf('{') + 1, ('"SMS_REVIEW_KEY":"' + $extra.SMS_REVIEW_KEY + '",'))
+    $null = $candidate | ConvertFrom-Json
+    [IO.File]::WriteAllText("$settings.next", $candidate)
+    [IO.File]::Replace("$settings.next", $settings, "$settings.pending")
+}
+
+function Assert-Drained {
+    $null = Get-OverdueCount
     # Direct sends only exist in memory. Defer a restart during recent send activity.
     $cutoff = [datetimeoffset]::Now.AddMinutes(-2)
     $logs = Get-ChildItem -LiteralPath "$data\od_logs" -Filter 'SMS_Log_*.log' -File | Sort-Object Name -Descending | Select-Object -First 2
@@ -201,11 +263,18 @@ function Wait-Healthy($Version) {
     do {
         try {
             $phone = Get-Health
-            if ($phone.up -eq $true -and $phone.detail -match '^Last ping \d+s ago') { return }
+            if ((Test-PhoneHealth $phone) -and $phone.detail -match '^Last ping \d+s ago') { return }
         } catch { }
         Start-Sleep -Seconds 5
     } while ([datetime]::UtcNow -lt $deadline)
     throw 'Health verification timed out'
+}
+
+function Complete-ReviewSettings {
+    if (Test-Path -LiteralPath "$data\install-settings.json.pending") {
+        Remove-Item -LiteralPath "$data\install-settings.review.json" -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath "$data\install-settings.json.pending"
+    }
 }
 
 function Restore-Bridge {
@@ -214,6 +283,10 @@ function Restore-Bridge {
     if (Test-Path -LiteralPath "$root.pending") {
         $previous = Read-BridgeVersion "$root.pending"
         Stop-Bridge
+        if (Test-Path -LiteralPath "$data\install-settings.json.pending") {
+            [IO.File]::Replace("$data\install-settings.json.pending","$data\install-settings.json","$data\install-settings.json.discard")
+            Remove-Item -LiteralPath "$data\install-settings.json.discard"
+        }
         if (Test-Path -LiteralPath $root) { [IO.Directory]::Move($root, "$root.failed.$([guid]::NewGuid().ToString('N'))") }
         [IO.Directory]::Move("$root.pending", $root)
     } else {
@@ -221,6 +294,7 @@ function Restore-Bridge {
     }
     Start-Bridge
     Wait-Healthy $previous
+    Complete-ReviewSettings
     if (Test-Path -LiteralPath "$root.switch") { Remove-Item -LiteralPath "$root.switch" }
     $result.installedVersion = $previous
     $result.status = 'rolled_back'
@@ -228,7 +302,9 @@ function Restore-Bridge {
 
 function Install-BridgePatch($Directory, $Version) {
     $result.stage = 'preflight'
-    if (!(Get-Health).up) { throw 'Unhealthy service' }
+    if (Test-Path -LiteralPath "$data\install-settings.json.pending") { throw 'Settings recovery pending' }
+    $phone = Get-Health
+    if (!(Test-PhoneHealth $phone) -or $phone.detail -notmatch '^Last ping \d+s ago') { throw 'Unhealthy service' }
     Assert-Drained
     if ((Read-BridgeVersion $root) -ne $result.installedVersion -or (Test-Path -LiteralPath "$root.pending")) { throw 'State changed' }
     $result.stage = 'swap'
@@ -239,10 +315,12 @@ function Install-BridgePatch($Directory, $Version) {
         [IO.Directory]::Move($root, "$root.pending")
         [IO.Directory]::Move($Directory, $root)
         if ((Read-BridgeBuild $root) -ne $build) { throw 'Installed source mismatch' }
+        Enable-StagedReview
         Start-Bridge
         $result.stage = 'verify'
         Wait-Healthy $Version
         [IO.Directory]::Move("$root.pending", "$root.backup.$([guid]::NewGuid().ToString('N'))")
+        Complete-ReviewSettings
         Remove-Item -LiteralPath "$root.switch"
         $result.installedVersion = $Version
         $result.verifiedUtc = [datetime]::UtcNow.ToString('o')
@@ -266,7 +344,7 @@ function Invoke-BridgeSecurity {
     $result.stage = 'discovery'
     Get-SecurityPlan $result.installedVersion
     if ($result.version -eq $result.installedVersion -and (Read-BridgeBuild $root) -eq $build) {
-        if (!(Get-Health).up) { throw 'Unhealthy service' }
+        if (!(Test-PhoneHealth (Get-Health))) { throw 'Unhealthy service' }
         $result.verifiedUtc = [datetime]::UtcNow.ToString('o')
         $result.status = 'current'
         return
