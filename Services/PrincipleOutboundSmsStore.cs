@@ -48,7 +48,16 @@ namespace SMS_Bridge.Services
             }
         }
 
-        // Replaces the stored record with the same Principle message id.
+        private static PrincipleOutboundSmsMapRecord PreserveReview(PrincipleOutboundSmsMapRecord stored,
+            PrincipleOutboundSmsMapRecord update)
+        {
+            if (stored.Delivery?.Review is not { } review) return update;
+            if (stored.SmsBridgeId != update.SmsBridgeId || update.Delivery?.GatewayAttempt != review.Attempt
+                || update.Delivery.Status == OutboundSmsStatus.Pending)
+                throw new InvalidOperationException("Cannot requeue a reviewed attempt");
+            return update with { Delivery = update.Delivery with { Review = review } };
+        }
+
         public async Task UpdateAsync(PrincipleOutboundSmsMapRecord record)
         {
             await SaveLock.WaitAsync();
@@ -64,7 +73,7 @@ namespace SMS_Bridge.Services
                 {
                     // Happy case handled below
                 }
-                records[index] = record;
+                records[index] = PreserveReview(records[index], record);
                 await SaveUnsafeAsync(records);
             }
             finally
@@ -96,7 +105,7 @@ namespace SMS_Bridge.Services
                     }
                     else
                     {
-                        records[index] = record;
+                        records[index] = PreserveReview(records[index], record);
                     }
                 }
                 await SaveUnsafeAsync(records);
@@ -124,7 +133,7 @@ namespace SMS_Bridge.Services
             var records = await LoadAsync();
             return records
                 .Where(r => r.Delivery?.Status == OutboundSmsStatus.Failed && !ClearedByLaterSend(r, records)
-                    && !(Guid.TryParse(r.SmsBridgeId, out var id) && HasReview(id, r.Delivery.GatewayAttempt)))
+                    && !r.Delivery.Reviewed)
                 .Select(r => new FailedSms(
                     PrincipleMessageId: r.PrincipleMessageId,
                     PatientId: r.PatientId,

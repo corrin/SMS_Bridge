@@ -45,7 +45,8 @@ namespace SMS_Bridge.Services
         private DateTimeOffset? _lastTestAt;
         // Read by phone-status without the queue lock, so a send in progress never delays it.
         private volatile string? _notConfirming;
-        private volatile (Guid Id, int Attempt)[] _overdue = [];
+        private volatile int _overdue;
+        private volatile int _reviewCount;
         private volatile int _directOverdue;
         private long _lastConfirmedTicks;
         private int _processing;
@@ -419,7 +420,7 @@ namespace SMS_Bridge.Services
         // Texts going nowhere mean texts aren't going out, however healthy the phone link looks.
         public PhoneStatusResponse WithSends(PhoneStatusResponse phone)
         {
-            var notConfirming = _notConfirming ?? Uncertain(_directOverdue + _overdue.Length);
+            var notConfirming = _notConfirming ?? Uncertain(_directOverdue + _overdue);
             return notConfirming == null
                 ? phone
                 : new PhoneStatusResponse(Up: false, Detail: $"{phone.Detail}, texts: {notConfirming}");
@@ -440,7 +441,7 @@ namespace SMS_Bridge.Services
             var detail = phone.OperationalDetail ?? "Gateway status unavailable";
             return new(legacy.Up, legacy.Detail, phone.Up && fault == null,
                 fault == null ? detail : $"{detail}, {fault}",
-                _overdue.Count(x => !_store.HasReview(x.Id, x.Attempt)), hold,
+                _reviewCount, hold,
                 phone.ObservedAt ?? _clock.GetUtcNow().ToUniversalTime(), phone.LastPingAt, phone.LastIncomingAt);
         }
 
@@ -448,7 +449,20 @@ namespace SMS_Bridge.Services
         {
             // Serialize with the phone result so a decision cannot race a retry of this attempt.
             await _lock.WaitAsync(token);
-            try { return await _store.ReviewAsync(id, choice, _clock); }
+            try
+            {
+                _jobs.TryGetValue(new SmsBridgeId(id), out var job);
+                if (job != null && (job.Delivery.Status != OutboundSmsStatus.AwaitingResult
+                    || job.Delivery.GatewayAttempt != choice.Attempt)) return null;
+                var decision = await _store.ReviewAsync(id, choice, _clock);
+                if (job != null && decision != null)
+                {
+                    job.Delivery = job.Delivery with { Review = new(job.Delivery.GatewayAttempt,
+                        decision.At, decision.Reviewer, decision.Reason) };
+                    CountOverdue();
+                }
+                return decision;
+            }
             finally { _lock.Release(); }
         }
 
@@ -463,7 +477,7 @@ namespace SMS_Bridge.Services
                 var (status, error) = await gateway.CheckAsync(id, job.Delivery.GatewayAttempt);
                 if (status is SmsStatus.Sent or SmsStatus.Delivered)
                     await FinishAsync(id, job, OutboundSmsStatus.Sent, null);
-                else if (status == SmsStatus.Failed && job.Principle != null && _store.HasReview(id.Value, job.Delivery.GatewayAttempt))
+                else if (status == SmsStatus.Failed && job.Delivery.Reviewed)
                     await FinishAsync(id, job, OutboundSmsStatus.Failed, "Phone reported failure after staff review");
                 else if (status == SmsStatus.Failed)
                     await SendFailedAsync(id, job, error ?? "Gateway reported send failure", confirmedFailure: true);
@@ -478,9 +492,14 @@ namespace SMS_Bridge.Services
                 if (status is SmsStatus.Sent or SmsStatus.Delivered or SmsStatus.Failed)
                     job.NextCheckAt = null;
             }
+            CountOverdue();
+        }
+
+        private void CountOverdue()
+        {
             _directOverdue = _jobs.Values.Count(j => j.NextCheckAt != null && j.Principle == null);
-            _overdue = _jobs.Where(x => x.Value.NextCheckAt != null && x.Value.Principle != null)
-                .Select(x => (x.Key.Value, x.Value.Delivery.GatewayAttempt)).ToArray();
+            _overdue = _jobs.Values.Count(j => j.NextCheckAt != null && j.Principle != null);
+            _reviewCount = _jobs.Values.Count(j => j.NextCheckAt != null && j.Principle != null && !j.Delivery.Reviewed);
         }
 
         private async Task SendAsync(SmsBridgeId smsBridgeId, Job job)
