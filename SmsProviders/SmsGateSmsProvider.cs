@@ -52,26 +52,37 @@ public sealed class SmsGateSmsProvider : ISmsProvider
 
     public async Task<PhoneStatusResponse> PhoneStatusAsync()
     {
+        string? fault = null;
         try
         {
             var hooks = await _http.GetFromJsonAsync<JsonElement[]>("webhooks");
             bool Registered(string name) => hooks?.Any(h => h.GetProperty("event").GetString() == name
                 && h.GetProperty("url").GetString() == "https://office.massey-smiles.co.nz/smsgateway/webhooks/smsgate") == true;
-            if (!Registered("sms:received")) return new(false, "Incoming SMS webhook missing");
-            if (!Registered("system:ping")) return new(false, "Gateway ping webhook missing");
-            lock (_heartbeat)
-            {
-                var now = _clock.GetUtcNow();
-                if (now - _lastPing >= TimeSpan.FromMinutes(10)) return new(false, "No gateway ping for 10 minutes");
-                if (MissingIncomingSms(now)) return new(false, "No incoming SMS for 2 hours 5 minutes. Check the test sender and send a test SMS");
-                var ping = _pingIds.Count == 0 ? "Waiting for first gateway ping" : $"Last ping {(int)(now - _lastPing).TotalSeconds}s ago";
-                var sms = _lastReceivedSms is { } last ? $"last incoming SMS {SendWindow.PracticeTime(last):ddd HH:mm}" : "waiting for first incoming SMS";
-                return new(true, $"{ping}, {sms}");
-            }
+            if (!Registered("sms:received")) fault = "Incoming SMS webhook missing";
+            else if (!Registered("system:ping")) fault = "Gateway ping webhook missing";
         }
         catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or KeyNotFoundException)
         {
-            return new(false, "Check SMS Gateway service, Wi-Fi and credentials");
+            fault = "Check SMS Gateway service, Wi-Fi and credentials";
+        }
+        lock (_heartbeat)
+        {
+            var now = _clock.GetUtcNow().ToUniversalTime();
+            PhoneStatusResponse Snapshot(bool up, string legacy, string detail) => new(up, legacy)
+            {
+                ObservedAt = now,
+                LastPingAt = _pingIds.Count == 0 ? null : _lastPing.ToUniversalTime(),
+                LastIncomingAt = _lastReceivedSms?.ToUniversalTime(),
+                OperationalDetail = detail
+            };
+            if (fault != null) return Snapshot(false, fault, fault);
+            if (now - _lastPing >= TimeSpan.FromMinutes(10))
+                return Snapshot(false, "No gateway ping for 10 minutes", "Gateway ping overdue");
+            if (MissingIncomingSms(now))
+                return Snapshot(false, "No incoming SMS for 2 hours 5 minutes. Check the test sender and send a test SMS", "Incoming SMS overdue");
+            var ping = _pingIds.Count == 0 ? "Waiting for first gateway ping" : $"Last ping {(int)(now - _lastPing).TotalSeconds}s ago";
+            var sms = _lastReceivedSms is { } last ? $"last incoming SMS {SendWindow.PracticeTime(last):ddd HH:mm}" : "waiting for first incoming SMS";
+            return Snapshot(true, $"{ping}, {sms}", _pingIds.Count == 0 ? "Waiting for first gateway ping" : "Gateway connected");
         }
     }
 

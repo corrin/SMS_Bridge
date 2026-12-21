@@ -102,7 +102,6 @@ public partial class PrincipleOutboundSmsStore
 
             var decision = new ReviewDecision(now, choice.Reviewer, choice.Reason);
             var path = ReviewPath(id, item.Attempt);
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             await File.WriteAllTextAsync(path + ".tmp", JsonSerializer.Serialize(decision));
             File.Move(path + ".tmp", path);
             return decision;

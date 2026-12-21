@@ -81,6 +81,8 @@ try
     var reviewsEnabled = configuredProviderType == SmsProviderType.SmsGate && !string.IsNullOrWhiteSpace(reviewKey);
     if (reviewsEnabled && (reviewKey!.Trim().Length < 32 || reviewKey == apiKey))
         throw new InvalidOperationException("SMS_REVIEW_KEY requires an independent key of at least 32 characters");
+    if (reviewsEnabled && !Directory.Exists(Path.Combine(AppData.BasePath, "msg_guids", "reviews")))
+        throw new InvalidOperationException("Provision the protected reviews directory before enabling SMS reviews");
     builder.WebHost.UseUrls(reviewsEnabled ? [listen, "http://127.0.0.1:5171"] : [listen]);
 
     var isDebugMode = configuration.GetValue<bool>("SmsSettings:EnableDebugMode");
