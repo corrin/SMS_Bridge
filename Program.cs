@@ -60,8 +60,8 @@ try
     // Caddy runs on the same machine and proxies to localhost:5170, so the default listens on
     // loopback only; Kestrel binds "localhost" to both 127.0.0.1 and ::1. A proxy on another machine needs this set to the LAN address, with the
     // Windows firewall limiting the port to that proxy.
-    builder.WebHost.UseUrls(configuration["Hosting:ListenUrl"]
-        ?? throw new InvalidOperationException("Hosting:ListenUrl must be configured in appsettings.json"));
+    var listen = configuration["Hosting:ListenUrl"]
+        ?? throw new InvalidOperationException("Hosting:ListenUrl must be configured in appsettings.json");
 
     var smsProvider = configuration["SmsSettings:Provider"]?.ToLower() ??
         throw new InvalidOperationException("SMS provider must be configured in appsettings.json");
@@ -77,6 +77,11 @@ try
 
     Configuration fileConfiguration = new Configuration(configuration);
     var apiKey = fileConfiguration.GetApiKey();
+    var reviewKey = configuration["SMS_REVIEW_KEY"];
+    var reviewsEnabled = configuredProviderType == SmsProviderType.SmsGate && !string.IsNullOrWhiteSpace(reviewKey);
+    if (reviewsEnabled && (reviewKey!.Trim().Length < 32 || reviewKey == apiKey))
+        throw new InvalidOperationException("SMS_REVIEW_KEY requires an independent key of at least 32 characters");
+    builder.WebHost.UseUrls(reviewsEnabled ? [listen, "http://127.0.0.1:5171"] : [listen]);
 
     var isDebugMode = configuration.GetValue<bool>("SmsSettings:EnableDebugMode");
 
@@ -166,6 +171,7 @@ try
         // No Principle texts to miss
     }
     var smsGatewayApi = app.MapGroup("/smsgateway");
+    if (reviewsEnabled) app.MapSmsReviews(reviewKey!);
 
     // Endpoint for sending SMS messages
     smsGatewayApi.MapPost("/send-sms", (SendSmsRequest request, SmsQueueService smsQueueService, HttpContext context) =>
@@ -370,7 +376,7 @@ try
     if (configuredProviderType == SmsProviderType.SmsGate)
     {
         smsGatewayApi.MapGet("/phone-status", async (ISmsProvider provider, BridgeHealth health, SmsQueueService queue) =>
-            Results.Ok(queue.WithSends(health.WithPhone(await ((SmsGateSmsProvider)provider).PhoneStatusAsync()))));
+            Results.Ok(queue.ReviewStatus(health.WithPhone(await ((SmsGateSmsProvider)provider).PhoneStatusAsync()))));
     }
 
     // Principle texts the bridge gave up on, until a later text to the same number goes out.
