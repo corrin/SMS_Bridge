@@ -44,7 +44,8 @@ namespace SMS_Bridge.Services
             var stuck = Stuck(StuckAfter);
             return stuck == null
                 ? phone
-                : new PhoneStatusResponse(Up: false, Detail: $"{phone.Detail}, bridge: {stuck}");
+                : phone with { Up = false, Detail = $"{phone.Detail}, bridge: {stuck}",
+                    OperationalDetail = "Bridge operation stalled" };
         }
 
         private sealed class Operation(Action onDispose) : IDisposable

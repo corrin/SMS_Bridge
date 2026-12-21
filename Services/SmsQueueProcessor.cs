@@ -428,15 +428,20 @@ namespace SMS_Bridge.Services
         private static string? Uncertain(int count) => count == 0 ? null
             : $"{count} SMS awaiting confirmation over 15 minutes. Check handset before resending";
 
-        public record Status(bool Up, string Detail, bool OperationalUp, string OperationalDetail, int ReviewCount, string? SendHold);
+        public record Status(bool Up, string Detail, bool OperationalUp, string OperationalDetail, int ReviewCount,
+            string? SendHold, DateTimeOffset ObservedAt, DateTimeOffset? LastPingAt, DateTimeOffset? LastIncomingAt);
 
         public Status ReviewStatus(PhoneStatusResponse phone)
         {
             var legacy = WithSends(phone);
-            var fault = _notConfirming ?? _heldBecause ?? Uncertain(_directOverdue);
+            var hold = _heldBecause == null ? null : "Sending held";
+            var fault = _notConfirming != null ? "Phone not confirming sends" : hold
+                ?? (_directOverdue > 0 ? "Direct SMS unconfirmed" : null);
+            var detail = phone.OperationalDetail ?? "Gateway status unavailable";
             return new(legacy.Up, legacy.Detail, phone.Up && fault == null,
-                fault == null ? phone.Detail : $"{phone.Detail}, texts: {fault}",
-                _overdue.Count(x => !_store.HasReview(x.Id, x.Attempt)), _heldBecause);
+                fault == null ? detail : $"{detail}, {fault}",
+                _overdue.Count(x => !_store.HasReview(x.Id, x.Attempt)), hold,
+                phone.ObservedAt ?? _clock.GetUtcNow().ToUniversalTime(), phone.LastPingAt, phone.LastIncomingAt);
         }
 
         public async Task<ReviewDecision?> ReviewAsync(Guid id, ReviewChoice choice, CancellationToken token)
