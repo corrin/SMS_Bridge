@@ -1,16 +1,11 @@
-# Run Scripts\install_bridge.ps1 from the checkout or use the protected local updater.
+# Installs or upgrades the SMS bridge on the server, in an elevated PowerShell as MSAdministrator:
+#   Invoke-WebRequest https://raw.githubusercontent.com/corrin/SMS_Bridge/master/Scripts/install_bridge.ps1 -OutFile $env:TEMP\install_bridge.ps1; Set-ExecutionPolicy Bypass -Scope Process -Force; & $env:TEMP\install_bridge.ps1
 # Use -Tag to pin an SMS Gateway release.
 # See PRODUCTION.md for phone setup and rollback.
 param([string]$Tag)
 $ErrorActionPreference = 'Stop'
-$helpers = @("$PSScriptRoot\security_update.ps1", "$env:ProgramFiles\SMS_Bridge_Security\security_update.ps1")
-$guard = $helpers | Where-Object {
-    (Test-Path -LiteralPath $_ -PathType Leaf) -and (Get-FileHash -LiteralPath $_).Hash -in
-        'B39AF011C1A4EA60E15A4ADD11F847E6380D39086468C9442D0FB2131786A413',
-        'C4F72EF564E282C5A7A71BB5DA7D8EC5DDDF4663A7A3646FCB742A594C591F30'
-} | Select-Object -First 1
-if (!$guard) { throw 'Run install_bridge.ps1 beside the matching security_update.ps1 from this release.' }
-. $guard
+$root = 'C:\Program Files\SMS_Bridge_Service'
+$data = 'C:\ProgramData\SMS_Bridge'
 $settings = "$data\install-settings.json"
 $gatewayFile = Join-Path $data 'smsgate.json'
 # Principle reaches the bridge through the admin app's Caddy, which serves the sites in this folder.
@@ -63,7 +58,8 @@ if (-not (Test-Path "$staged\SMS_Bridge.exe")) { throw "The release has no SMS_B
 if ((Get-Content "$staged\appsettings.json" -Raw | ConvertFrom-Json).SmsSettings.Provider -ne 'SmsGate') { throw 'Select an SMS Gateway release.' }
 $service = Get-Service SMS_Bridge -ErrorAction SilentlyContinue
 $legacy = Get-ScheduledTask -TaskName 'SMS bridge' -ErrorAction SilentlyContinue
-if ($service -and $service.Status -ne 'Stopped') { Stop-Service SMS_Bridge }
+$running = $service -and $service.Status -ne 'Stopped'
+if ($running) { Stop-Service SMS_Bridge }
 if ($legacy) {
     Disable-ScheduledTask -TaskName 'SMS bridge' | Out-Null
     Stop-ScheduledTask -TaskName 'SMS bridge'
@@ -71,16 +67,20 @@ if ($legacy) {
 }
 if (Get-Process SMS_Bridge -ErrorAction SilentlyContinue) { throw 'Another bridge is still running.' }
 $map = "$data\msg_guids\${env:COMPUTERNAME}_principle_sms_map.json"
-if ((-not $service -or $service.StartType -eq "Disabled") -and (Test-Path $map)) {
+if (Test-Path $map) {
     $records = Get-Content $map -Raw | ConvertFrom-Json
-    if ($records | Where-Object { $_.Delivery -and $_.Delivery.Status -in 0,1,'Pending','AwaitingResult' }) {
+    if (($records | Where-Object { $_.Delivery.Review }) -and
+        (Get-Item "$staged\SMS_Bridge.dll").VersionInfo.ProductVersion -ne (Get-Item "$root\SMS_Bridge.dll").VersionInfo.ProductVersion) {
+        if ($running) { Start-Service SMS_Bridge }
+        throw 'Use the guarded updater for a source change with retained reviews.'
+    }
+    if ((-not $service -or $service.StartType -eq "Disabled") -and ($records | Where-Object { $_.Delivery -and $_.Delivery.Status -in 0,1,'Pending','AwaitingResult' })) {
         throw 'Pending or unconfirmed messages. Follow rollback in PRODUCTION.md to drain the old queue.'
     }
 }
-icacls $data /grant '*S-1-5-19:(OI)(CI)M' | Out-Null
-if ($LASTEXITCODE) { throw 'Cannot grant service access to bridge data.' }
-foreach ($file in $settings,$gatewayFile) {
-    icacls $file /inheritance:r /grant:r 'SYSTEM:F' 'Administrators:F' '*S-1-5-19:R' | Out-Null
+foreach ($file in $data,$settings,$gatewayFile) {
+    $access = if ($file -eq $data) { '/grant','*S-1-5-19:(OI)(CI)M' } else { '/inheritance:r','/grant:r','SYSTEM:F','Administrators:F','*S-1-5-19:R' }
+    icacls $file @access | Out-Null
     if ($LASTEXITCODE) { throw "Cannot secure $file" }
 }
 New-Item -ItemType Directory -Force $root | Out-Null
@@ -127,9 +127,6 @@ if (-not (Test-Path $sitePath) -or (Get-Content $sitePath -Raw).Trim() -ne $site
     Restart-Service caddy
 }
 
-sc.exe sidtype SMS_Bridge unrestricted | Out-Null
-if ($LASTEXITCODE) { throw 'Cannot enable service SID' }
-Protect-MessageStore
 Start-Service SMS_Bridge
 $status = $null; $deadline = (Get-Date).AddMinutes(1)
 while (-not $status -and (Get-Date) -lt $deadline) { Start-Sleep 3; try { $status = Invoke-RestMethod http://localhost:5170/smsgateway/gateway-status -Headers @{ 'X-API-Key' = $key } } catch { } }

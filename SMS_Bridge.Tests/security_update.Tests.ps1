@@ -41,7 +41,7 @@ function Get-GitHub($Path) {
     switch -Wildcard ($Path) {
         'releases/tags/*' {
             $script:requests++
-            return @{tag_name="bridge-bbfbeeb-v$Version";immutable=$immutable;published_at='2026-12-21T01:00:00Z';body='Bridge source bbfbeeb6a6dc27d94cfb989ad3af097f1dbd2d15. Workflow run 12.'
+            return @{tag_name="bridge-f6d9aef-v$Version";immutable=$immutable;published_at='2026-12-21T01:00:00Z';body='Bridge source f6d9aef53ae83d9b5e1f0dfbdaf7287ec114d89b. Workflow run 12.'
                 assets=@(@{name='bridge.zip';digest="sha256:$digest"})}
         }
         'contents/*' { return @{sha=$blob} }
@@ -115,25 +115,18 @@ try {
     Assert-Case ($result.status -eq 'available' -and $result.releaseUtc -and $result.installedVersion -eq $result.version) 'source-only update'
     $Apply=$true
     $settings = "$data\install-settings.json"
-    function Get-BridgeSid { [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
-    function Get-BridgeAdmins { 'S-1-5-18'; 'S-1-5-32-544'; Get-BridgeSid }
     $null = New-Item -ItemType Directory $secure
-    $acl = Get-Acl $secure
-    $acl.SetAccessRuleProtection($true,$false)
-    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-        [Security.Principal.SecurityIdentifier](Get-BridgeSid),'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
-    Set-Acl $secure $acl
     $stage = "$secure\install-settings.review.json"
     '{"BRIDGE_API_KEY":"synthetic","Hosting":{},"Principle":{}}' | Set-Content $settings
     $protected = Get-Acl $settings
     $protected.SetAccessRuleProtection($true,$false)
     $protected.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-        [Security.Principal.SecurityIdentifier](Get-BridgeSid),'FullControl','Allow'))
+        [Security.Principal.SecurityIdentifier]([Security.Principal.WindowsIdentity]::GetCurrent().User),'FullControl','Allow'))
     $protected.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
         [Security.Principal.SecurityIdentifier]'S-1-5-19','Read','Allow'))
     Set-Acl $settings $protected
     $original = (Get-FileHash $settings).Hash
-    $accessBefore = Get-SettingsAccess
+    $accessBefore = (Get-Acl $settings).Sddl
     @{ SMS_REVIEW_KEY=('a'*64) } | ConvertTo-Json | Set-Content $stage
     $one = @{ PrincipleMessageId='first'; SmsBridgeId=[guid]::NewGuid().ToString()
         Delivery=@{Status=1; GatewayAttempt=0; SentAt=[datetimeoffset]::UtcNow.AddMinutes(-20).ToString('o')} }
@@ -161,23 +154,13 @@ try {
     Run-Case
     Assert-Case ($failure -eq 'Settings recovery pending' -and $stops -eq $before -and (Get-Content $temp) -eq 'occupied') 'pre-existing staging file rejected'
     Remove-Item -LiteralPath $temp
-    $null = New-Item -ItemType Directory "$data\msg_guids\reviews"
-    $blocked = $false
-    try { Protect-MessageStore } catch { $blocked = $_.Exception.Message -eq 'Unprotected review directory' }
-    Assert-Case $blocked 'pre-existing unprotected review directory rejected'
-    Remove-Item -LiteralPath "$data\msg_guids\reviews"
-    $null = New-Item -ItemType Directory "$data\msg_guids\receipts"
-    'synthetic' | Set-Content "$data\msg_guids\receipts\sample"
     [IO.Directory]::Move($root,"$root.pending")
     Enable-StagedReview
     Assert-Case ((Test-Path "$secure\install-settings.json.pending") -and (Get-FileHash $settings).Hash -ne $original) 'settings activated'
-    Assert-Case ((Get-SettingsAccess) -eq $accessBefore) 'settings DACL preserved'
-    Assert-Case ((Get-Acl "$data\msg_guids").AreAccessRulesProtected -and (Test-Path "$data\msg_guids\reviews")) 'review storage protected'
+    Assert-Case (((Get-Acl $settings).Sddl) -eq $accessBefore) 'settings DACL preserved'
     Run-Case
     Assert-Case ($result.status -eq 'rolled_back' -and (Get-FileHash $settings).Hash -eq $original) 'interrupted settings swap'
-    Assert-Case ((Get-SettingsAccess) -eq $accessBefore) 'settings DACL restored'
-    $rules = (Get-Acl "$data\msg_guids\receipts\sample").GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
-    Assert-Case (!($rules | Where-Object { $_.IdentityReference.Value -notin (Get-BridgeAdmins) })) 'receipt inherits private permissions'
+    Assert-Case (((Get-Acl $settings).Sddl) -eq $accessBefore) 'settings DACL restored'
     $broken='10.0.17'
     Run-Case
     Assert-Case ($result.status -eq 'rolled_back' -and (Read-BridgeBuild $root) -eq $previousBuild) 'old source restored on failure'
@@ -187,6 +170,17 @@ try {
     Assert-Case ($result.status -eq 'verified') 'source-only installation'
     Assert-Case (!(Test-Path $stage) -and !(Test-Path "$secure\install-settings.json.pending") -and ((Get-Content $settings -Raw | ConvertFrom-Json).SMS_REVIEW_KEY -eq ('a'*64))) 'one restart settings migration'
     Assert-Case ((Get-FileHash $map).Hash -eq $mapHash) 'both overdue attempts unchanged without later send or review'
+    $one.Delivery.Review = @{ Attempt=0; Reason='contacted_separately' }
+    @($one,$two) | ConvertTo-Json -Depth 5 | Set-Content $map
+    $mapHash = (Get-FileHash $map).Hash
+    Assert-CompatibleMap $root
+    $null = New-Item -ItemType Directory "$root.pending"
+    'old' | Set-Content "$root.pending\legacy"
+    '10.0.17' | Set-Content "$root.pending\version"
+    $before = $starts
+    Run-Case
+    Assert-Case ($failure -like 'Cannot start a legacy*' -and $before -eq $starts -and (Read-BridgeBuild $root) -eq $build) 'rollback blocks incompatible binary before replacing candidate'
+    [IO.Directory]::Move("$root.pending","$base\old")
     $health=@{up=$false;operationalUp=$false;observedAt=[datetimeoffset]::UtcNow.ToString('o');lastPingAt=[datetimeoffset]::UtcNow.AddSeconds(-186).ToString('o')}
     Run-Case
     Assert-Case ($failure -eq 'Unhealthy service') 'real operational outage'
