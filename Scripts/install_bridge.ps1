@@ -122,6 +122,69 @@ if (-not (Test-Path $sitePath) -or (Get-Content $sitePath -Raw).Trim() -ne $site
     Restart-Service caddy
 }
 
+function Get-BridgeAdmins {
+    'S-1-5-18'
+    'S-1-5-32-544'
+    (Get-LocalGroupMember -SID 'S-1-5-32-544').SID.Value
+}
+
+function Get-BridgeSid {
+    ([Security.Principal.NTAccount]'NT SERVICE\SMS_Bridge').Translate([Security.Principal.SecurityIdentifier]).Value
+}
+
+function Assert-PlainPath($Path) {
+    if ((Get-Item -Force -LiteralPath $Path).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected reparse point' }
+}
+
+function Protect-MessageStore {
+    $path = "$data\msg_guids"
+    $admins = @(Get-BridgeAdmins)
+    $sid = Get-BridgeSid
+    $trusted = $admins + $sid
+    Assert-PlainPath $data
+    if (!(Test-Path -LiteralPath $path)) { $null = New-Item -ItemType Directory -Path $path }
+    Assert-PlainPath $path
+    $acl = Get-Acl -LiteralPath $path
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin ($trusted + 'S-1-5-19')) { throw 'Unexpected store owner' }
+    # Validate each directory before walking it. The service owns its messages and receipt files.
+    $dirs = @($path)
+    for ($i=0; $i -lt $dirs.Count; $i++) {
+        foreach ($entry in (Get-ChildItem -LiteralPath $dirs[$i] -Force)) {
+            Assert-PlainPath $entry.FullName
+            if ($entry.PSIsContainer) {
+                if ($i -ne 0 -or $entry.Name -notin 'receipts','reviews') { throw 'Unexpected store directory' }
+                $dirs += $entry.FullName
+            }
+            $child = Get-Acl -LiteralPath $entry.FullName
+            if ($child.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin ($trusted + 'S-1-5-19') -or
+                $child.AreAccessRulesProtected -or $child.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier]).Count) {
+                throw 'Unexpected store permissions'
+            }
+            if ($entry.Name -eq 'reviews' -and !$acl.AreAccessRulesProtected) { throw 'Unprotected review directory' }
+        }
+    }
+    $acl.SetAccessRuleProtection($true,$false)
+    foreach ($rule in $acl.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier])) {
+        if ($rule.IdentityReference.Value -notin $trusted) { throw 'Unexpected explicit store access' }
+    }
+    foreach ($principal in 'S-1-5-18','S-1-5-32-544',$sid) {
+        $rights = if ($principal -eq $sid) { 'Modify' } else { 'FullControl' }
+        $acl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.SecurityIdentifier]$principal,$rights,'ContainerInherit,ObjectInherit','None','Allow'))
+    }
+    [IO.Directory]::SetAccessControl($path,$acl)
+    if (!(Test-Path -LiteralPath "$path\reviews")) { $null = New-Item -ItemType Directory -Path "$path\reviews" }
+    foreach ($dir in $path,"$path\reviews") {
+        Assert-PlainPath $dir
+        $rules = (Get-Acl -LiteralPath $dir).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+        if ($rules | Where-Object { $_.IdentityReference.Value -notin $trusted }) { throw 'Unexpected message access' }
+        if (!($rules | Where-Object { $_.IdentityReference.Value -eq $sid -and $_.AccessControlType -eq 'Allow' -and
+            ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::Modify) -eq [Security.AccessControl.FileSystemRights]::Modify })) { throw 'Service lacks message access' }
+    }
+}
+sc.exe sidtype SMS_Bridge unrestricted | Out-Null
+if ($LASTEXITCODE) { throw 'Cannot enable service SID' }
+Protect-MessageStore
 Start-Service SMS_Bridge
 $status = $null; $deadline = (Get-Date).AddMinutes(1)
 while (-not $status -and (Get-Date) -lt $deadline) { Start-Sleep 3; try { $status = Invoke-RestMethod http://localhost:5170/smsgateway/gateway-status -Headers @{ 'X-API-Key' = $key } } catch { } }
