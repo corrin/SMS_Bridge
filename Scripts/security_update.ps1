@@ -7,10 +7,11 @@ $ProgressPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'
 $root = 'C:\Program Files\SMS_Bridge_Service'
 $data = 'C:\ProgramData\SMS_Bridge'
+$secure = 'C:\Program Files\SMS_Bridge_Security'
 $api = 'https://api.github.com/repos/corrin/SMS_Bridge'
 $workflow = '.github/workflows/servicing.yml'
-$workflowBlob = 'bd1e1cd95843ebef70b8fa3067cfc8d437a3f459'
-$build = '1.0.0+f00edc85'
+$workflowBlob = '8b187ca974330b1c293bb1ec1bf5f6244495b599'
+$build = '1.0.0+bbfbeeb6'
 $previousBuild = '1.0.0+d6e81dd5'
 $packages = @(
     'Microsoft.NETCore.App.Runtime.win-x64'
@@ -105,10 +106,10 @@ function Get-GitHub([string]$Path) {
 }
 
 function Get-BridgeRelease($Version) {
-    $tag = "bridge-f00edc8-v$Version"
+    $tag = "bridge-bbfbeeb-v$Version"
     $release = Get-GitHub "releases/tags/$tag"
     if ($release.tag_name -cne $tag -or !$release.immutable -or $release.draft -or $release.prerelease -or
-        $release.body -cnotmatch '^Bridge source f00edc858f8bd66dcf4afd8cc07cae802f668957\. Workflow run (\d+)\.\s*$') { throw 'Release identity' }
+        $release.body -cnotmatch '^Bridge source bbfbeeb6a6dc27d94cfb989ad3af097f1dbd2d15\. Workflow run (\d+)\.\s*$') { throw 'Release identity' }
     return $release
 }
 
@@ -206,18 +207,105 @@ function Get-OverdueCount {
 
 function Test-PhoneHealth($Phone) {
     if ((Read-BridgeBuild $root) -eq $build) {
-        return ($Phone.operationalUp -is [bool] -and $Phone.operationalUp)
+        if ($Phone.operationalUp -isnot [bool] -or !$Phone.operationalUp -or !$Phone.lastPingAt -or !$Phone.observedAt) { return $false }
+        $seen = [datetimeoffset]$Phone.observedAt
+        $ping = [datetimeoffset]$Phone.lastPingAt
+        return ($seen -ge $ping -and ($seen - $ping).TotalSeconds -lt 600 -and
+            [math]::Abs(([datetimeoffset]::UtcNow - $seen).TotalSeconds) -lt 30)
     }
     if ($Phone.up -isnot [bool]) { return $false }
-    if ($Phone.up) { return $true }
+    if ($Phone.up) { return $Phone.detail -match '^Last ping \d+s ago' }
     # The legacy status combines a healthy signed ping and overdue lookups into one warning.
     if ($Phone.detail -cnotmatch '^Last ping ([0-9]{1,3})s ago, (?:last incoming SMS [A-Za-z]{3} \d\d:\d\d|waiting for first incoming SMS), texts: ([1-9]\d*) SMS awaiting confirmation over 15 minutes\. Check handset before resending\z') { return $false }
     return ([int]$Matches[1] -lt 600 -and [int]$Matches[2] -eq (Get-OverdueCount))
 }
 
+function Get-BridgeAdmins {
+    'S-1-5-18'
+    'S-1-5-32-544'
+    (Get-LocalGroupMember -SID 'S-1-5-32-544').SID.Value
+}
+
+function Get-BridgeSid {
+    ([Security.Principal.NTAccount]'NT SERVICE\SMS_Bridge').Translate([Security.Principal.SecurityIdentifier]).Value
+}
+
+function Assert-PlainPath($Path) {
+    if ((Get-Item -Force -LiteralPath $Path).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected reparse point' }
+}
+
+function Protect-MessageStore {
+    $path = "$data\msg_guids"
+    $admins = @(Get-BridgeAdmins)
+    $sid = Get-BridgeSid
+    $trusted = $admins + $sid
+    Assert-PlainPath $data
+    if (!(Test-Path -LiteralPath $path)) { $null = New-Item -ItemType Directory -Path $path }
+    Assert-PlainPath $path
+    $acl = Get-Acl -LiteralPath $path
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin ($trusted + 'S-1-5-19')) { throw 'Unexpected store owner' }
+    # Validate each directory before walking it. The service owns its messages and receipt files.
+    $dirs = @($path)
+    for ($i=0; $i -lt $dirs.Count; $i++) {
+        foreach ($entry in (Get-ChildItem -LiteralPath $dirs[$i] -Force)) {
+            Assert-PlainPath $entry.FullName
+            if ($entry.PSIsContainer) {
+                if ($i -ne 0 -or $entry.Name -notin 'receipts','reviews') { throw 'Unexpected store directory' }
+                $dirs += $entry.FullName
+            }
+            $child = Get-Acl -LiteralPath $entry.FullName
+            if ($child.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin ($trusted + 'S-1-5-19') -or
+                $child.AreAccessRulesProtected -or $child.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier]).Count) {
+                throw 'Unexpected store permissions'
+            }
+            if ($entry.Name -eq 'reviews' -and !$acl.AreAccessRulesProtected) { throw 'Unprotected review directory' }
+        }
+    }
+    $acl.SetAccessRuleProtection($true,$false)
+    foreach ($rule in $acl.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier])) {
+        if ($rule.IdentityReference.Value -notin $trusted) { throw 'Unexpected explicit store access' }
+    }
+    foreach ($principal in 'S-1-5-18','S-1-5-32-544',$sid) {
+        $rights = if ($principal -eq $sid) { 'Modify' } else { 'FullControl' }
+        $acl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.SecurityIdentifier]$principal,$rights,'ContainerInherit,ObjectInherit','None','Allow'))
+    }
+    [IO.Directory]::SetAccessControl($path,$acl)
+    if (!(Test-Path -LiteralPath "$path\reviews")) { $null = New-Item -ItemType Directory -Path "$path\reviews" }
+    foreach ($dir in $path,"$path\reviews") {
+        Assert-PlainPath $dir
+        $rules = (Get-Acl -LiteralPath $dir).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+        if ($rules | Where-Object { $_.IdentityReference.Value -notin $trusted }) { throw 'Unexpected message access' }
+        if (!($rules | Where-Object { $_.IdentityReference.Value -eq $sid -and $_.AccessControlType -eq 'Allow' -and
+            ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::Modify) -eq [Security.AccessControl.FileSystemRights]::Modify })) { throw 'Service lacks message access' }
+    }
+}
+
+function Assert-PrivateStage {
+    $admins = @(Get-BridgeAdmins)
+    foreach ($path in $secure,"$secure\install-settings.review.json") {
+        Assert-PlainPath $path
+        $acl = Get-Acl -LiteralPath $path
+        if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $admins -or
+            ($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) |
+                Where-Object { $_.IdentityReference.Value -notin $admins -and $_.AccessControlType -eq 'Allow' })) { throw 'Unprotected staging' }
+    }
+    foreach ($suffix in 'next','pending','discard') {
+        if (Test-Path -LiteralPath "$secure\install-settings.json.$suffix") { throw 'Settings recovery pending' }
+    }
+    Assert-PlainPath "$data\install-settings.json"
+    if (!(Get-Acl -LiteralPath "$data\install-settings.json").AreAccessRulesProtected) { throw 'Settings require protected permissions' }
+}
+
+function Get-SettingsAccess {
+    (Get-Acl -LiteralPath "$data\install-settings.json").GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)
+}
+
 function Enable-StagedReview {
-    $stage = "$data\install-settings.review.json"
+    $stage = "$secure\install-settings.review.json"
     if (!(Test-Path -LiteralPath $stage)) { return }
+    Assert-PrivateStage
+    Protect-MessageStore
     $settings = "$data\install-settings.json"
     $raw = [IO.File]::ReadAllText($settings)
     $config = $raw | ConvertFrom-Json
@@ -226,8 +314,16 @@ function Enable-StagedReview {
         $extra.SMS_REVIEW_KEY -eq $config.BRIDGE_API_KEY -or $config.PSObject.Properties['SMS_REVIEW_KEY']) { throw 'Invalid review settings' }
     $candidate = $raw.Insert($raw.IndexOf('{') + 1, ('"SMS_REVIEW_KEY":"' + $extra.SMS_REVIEW_KEY + '",'))
     $null = $candidate | ConvertFrom-Json
-    [IO.File]::WriteAllText("$settings.next", $candidate)
-    [IO.File]::Replace("$settings.next", $settings, "$settings.pending")
+    $access = Get-SettingsAccess
+    $next = "$secure\install-settings.json.next"
+    $file = [IO.File]::Open($next,'CreateNew','Write','None')
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($candidate)
+        $file.Write($bytes,0,$bytes.Length)
+        $file.Flush($true)
+    } finally { $file.Dispose() }
+    [IO.File]::Replace($next, $settings, "$secure\install-settings.json.pending")
+    if ((Get-SettingsAccess) -ne $access) { throw 'Settings access changed' }
 }
 
 function Assert-Drained {
@@ -263,7 +359,7 @@ function Wait-Healthy($Version) {
     do {
         try {
             $phone = Get-Health
-            if ((Test-PhoneHealth $phone) -and $phone.detail -match '^Last ping \d+s ago') { return }
+            if (Test-PhoneHealth $phone) { return }
         } catch { }
         Start-Sleep -Seconds 5
     } while ([datetime]::UtcNow -lt $deadline)
@@ -271,9 +367,9 @@ function Wait-Healthy($Version) {
 }
 
 function Complete-ReviewSettings {
-    if (Test-Path -LiteralPath "$data\install-settings.json.pending") {
-        Remove-Item -LiteralPath "$data\install-settings.review.json" -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath "$data\install-settings.json.pending"
+    if (Test-Path -LiteralPath "$secure\install-settings.json.pending") {
+        Remove-Item -LiteralPath "$secure\install-settings.review.json" -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath "$secure\install-settings.json.pending"
     }
 }
 
@@ -283,9 +379,9 @@ function Restore-Bridge {
     if (Test-Path -LiteralPath "$root.pending") {
         $previous = Read-BridgeVersion "$root.pending"
         Stop-Bridge
-        if (Test-Path -LiteralPath "$data\install-settings.json.pending") {
-            [IO.File]::Replace("$data\install-settings.json.pending","$data\install-settings.json","$data\install-settings.json.discard")
-            Remove-Item -LiteralPath "$data\install-settings.json.discard"
+        if (Test-Path -LiteralPath "$secure\install-settings.json.pending") {
+            [IO.File]::Replace("$secure\install-settings.json.pending","$data\install-settings.json","$secure\install-settings.json.discard")
+            Remove-Item -LiteralPath "$secure\install-settings.json.discard"
         }
         if (Test-Path -LiteralPath $root) { [IO.Directory]::Move($root, "$root.failed.$([guid]::NewGuid().ToString('N'))") }
         [IO.Directory]::Move("$root.pending", $root)
@@ -302,9 +398,10 @@ function Restore-Bridge {
 
 function Install-BridgePatch($Directory, $Version) {
     $result.stage = 'preflight'
-    if (Test-Path -LiteralPath "$data\install-settings.json.pending") { throw 'Settings recovery pending' }
+    if (Test-Path -LiteralPath "$secure\install-settings.json.pending") { throw 'Settings recovery pending' }
     $phone = Get-Health
-    if (!(Test-PhoneHealth $phone) -or $phone.detail -notmatch '^Last ping \d+s ago') { throw 'Unhealthy service' }
+    if (Test-Path -LiteralPath "$secure\install-settings.review.json") { Assert-PrivateStage }
+    if (!(Test-PhoneHealth $phone)) { throw 'Unhealthy service' }
     Assert-Drained
     if ((Read-BridgeVersion $root) -ne $result.installedVersion -or (Test-Path -LiteralPath "$root.pending")) { throw 'State changed' }
     $result.stage = 'swap'

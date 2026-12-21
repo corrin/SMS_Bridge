@@ -27,7 +27,7 @@ jobs:
           patch=$(curl --retry 2 -fsS https://api.nuget.org/v3-flatcontainer/microsoft.netcore.app.runtime.win-x64/index.json | jq -r '.versions[]' | grep -Ex '10\.0\.[0-9]+' | sort -V | tail -1)
           if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
             gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" > releases.json
-            if jq -e --arg tag "bridge-f00edc8-v$patch" 'any(.[]; .tag_name==$tag and .immutable and (.draft|not))' releases.json; then exit 0; fi
+            if jq -e --arg tag "bridge-bbfbeeb-v$patch" 'any(.[]; .tag_name==$tag and .immutable and (.draft|not))' releases.json; then exit 0; fi
           fi
           echo "patch=$patch" >> "$GITHUB_OUTPUT"
   package:
@@ -39,7 +39,7 @@ jobs:
       digest: ${{ steps.bundle.outputs.digest }}
     env:
       PATCH: ${{ needs.plan.outputs.patch }}
-      SOURCE: f00edc858f8bd66dcf4afd8cc07cae802f668957
+      SOURCE: bbfbeeb6a6dc27d94cfb989ad3af097f1dbd2d15
     steps:
       - id: bundle
         shell: pwsh
@@ -61,7 +61,7 @@ jobs:
           $feed = 'https://api.nuget.org/v3/index.json'
           dotnet test SMS_Bridge.Tests -c Release "-p:RestoreSources=$feed" --logger 'trx;LogFileName=suite.trx' --results-directory ../results
           [xml]$report = Get-Content ../results/suite.trx -Raw
-          if ([int]$report.TestRun.ResultSummary.Counters.passed -lt 80 -or [int]$report.TestRun.ResultSummary.Counters.notExecuted) { throw 'Tests incomplete' }
+          if ([int]$report.TestRun.ResultSummary.Counters.passed -lt 81 -or [int]$report.TestRun.ResultSummary.Counters.notExecuted) { throw 'Tests incomplete' }
           git clean -fdx -e global.json
           git restore --worktree -- SMS_Bridge.Tests
           dotnet publish SMS_Bridge.csproj -c Release -r win-x64 --self-contained true -o ../package --source $feed "-p:RuntimeFrameworkVersion=$env:PATCH" -p:NuGetAuditMode=all '-warnaserror:NU1900,NU1901,NU1902,NU1903,NU1904,NU1905'
@@ -104,4 +104,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PATCH: ${{ needs.plan.outputs.patch }}
         run: |
-          gh release create "bridge-f00edc8-v$PATCH" bridge.zip --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "SMS Bridge f00edc8 .NET $PATCH" --notes "Bridge source f00edc858f8bd66dcf4afd8cc07cae802f668957. Workflow run $GITHUB_RUN_ID." --latest=false
+          gh release create "bridge-bbfbeeb-v$PATCH" bridge.zip --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "SMS Bridge bbfbeeb .NET $PATCH" --notes "Bridge source bbfbeeb6a6dc27d94cfb989ad3af097f1dbd2d15. Workflow run $GITHUB_RUN_ID." --latest=false
