@@ -1,11 +1,16 @@
-# Installs or upgrades the SMS bridge on the server, in an elevated PowerShell as MSAdministrator:
-#   Invoke-WebRequest https://raw.githubusercontent.com/corrin/SMS_Bridge/master/Scripts/install_bridge.ps1 -OutFile $env:TEMP\install_bridge.ps1; Set-ExecutionPolicy Bypass -Scope Process -Force; & $env:TEMP\install_bridge.ps1
+# Run Scripts\install_bridge.ps1 from the checkout or use the protected local updater.
 # Use -Tag to pin an SMS Gateway release.
 # See PRODUCTION.md for phone setup and rollback.
 param([string]$Tag)
 $ErrorActionPreference = 'Stop'
-$root = 'C:\Program Files\SMS_Bridge_Service'
-$data = 'C:\ProgramData\SMS_Bridge'
+$helpers = @("$PSScriptRoot\security_update.ps1", "$env:ProgramFiles\SMS_Bridge_Security\security_update.ps1")
+$guard = $helpers | Where-Object {
+    (Test-Path -LiteralPath $_ -PathType Leaf) -and (Get-FileHash -LiteralPath $_).Hash -in
+        'B39AF011C1A4EA60E15A4ADD11F847E6380D39086468C9442D0FB2131786A413',
+        'C4F72EF564E282C5A7A71BB5DA7D8EC5DDDF4663A7A3646FCB742A594C591F30'
+} | Select-Object -First 1
+if (!$guard) { throw 'Run install_bridge.ps1 beside the matching security_update.ps1 from this release.' }
+. $guard
 $settings = "$data\install-settings.json"
 $gatewayFile = Join-Path $data 'smsgate.json'
 # Principle reaches the bridge through the admin app's Caddy, which serves the sites in this folder.
@@ -122,66 +127,6 @@ if (-not (Test-Path $sitePath) -or (Get-Content $sitePath -Raw).Trim() -ne $site
     Restart-Service caddy
 }
 
-function Get-BridgeAdmins {
-    'S-1-5-18'
-    'S-1-5-32-544'
-    (Get-LocalGroupMember -SID 'S-1-5-32-544').SID.Value
-}
-
-function Get-BridgeSid {
-    ([Security.Principal.NTAccount]'NT SERVICE\SMS_Bridge').Translate([Security.Principal.SecurityIdentifier]).Value
-}
-
-function Assert-PlainPath($Path) {
-    if ((Get-Item -Force -LiteralPath $Path).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected reparse point' }
-}
-
-function Protect-MessageStore {
-    $path = "$data\msg_guids"
-    $admins = @(Get-BridgeAdmins)
-    $sid = Get-BridgeSid
-    $trusted = $admins + $sid
-    Assert-PlainPath $data
-    if (!(Test-Path -LiteralPath $path)) { $null = New-Item -ItemType Directory -Path $path }
-    Assert-PlainPath $path
-    $acl = Get-Acl -LiteralPath $path
-    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin ($trusted + 'S-1-5-19')) { throw 'Unexpected store owner' }
-    # Validate each directory before walking it. The service owns its messages and receipt files.
-    $dirs = @($path)
-    for ($i=0; $i -lt $dirs.Count; $i++) {
-        foreach ($entry in (Get-ChildItem -LiteralPath $dirs[$i] -Force)) {
-            Assert-PlainPath $entry.FullName
-            if ($entry.PSIsContainer) {
-                if ($i -ne 0 -or $entry.Name -notin 'receipts','reviews') { throw 'Unexpected store directory' }
-                $dirs += $entry.FullName
-            }
-            $child = Get-Acl -LiteralPath $entry.FullName
-            if ($child.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin ($trusted + 'S-1-5-19') -or
-                $child.AreAccessRulesProtected -or $child.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier]).Count) {
-                throw 'Unexpected store permissions'
-            }
-            if ($entry.Name -eq 'reviews' -and !$acl.AreAccessRulesProtected) { throw 'Unprotected review directory' }
-        }
-    }
-    $acl.SetAccessRuleProtection($true,$false)
-    foreach ($rule in $acl.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier])) {
-        if ($rule.IdentityReference.Value -notin $trusted) { throw 'Unexpected explicit store access' }
-    }
-    foreach ($principal in 'S-1-5-18','S-1-5-32-544',$sid) {
-        $rights = if ($principal -eq $sid) { 'Modify' } else { 'FullControl' }
-        $acl.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-            [Security.Principal.SecurityIdentifier]$principal,$rights,'ContainerInherit,ObjectInherit','None','Allow'))
-    }
-    [IO.Directory]::SetAccessControl($path,$acl)
-    if (!(Test-Path -LiteralPath "$path\reviews")) { $null = New-Item -ItemType Directory -Path "$path\reviews" }
-    foreach ($dir in $path,"$path\reviews") {
-        Assert-PlainPath $dir
-        $rules = (Get-Acl -LiteralPath $dir).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
-        if ($rules | Where-Object { $_.IdentityReference.Value -notin $trusted }) { throw 'Unexpected message access' }
-        if (!($rules | Where-Object { $_.IdentityReference.Value -eq $sid -and $_.AccessControlType -eq 'Allow' -and
-            ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::Modify) -eq [Security.AccessControl.FileSystemRights]::Modify })) { throw 'Service lacks message access' }
-    }
-}
 sc.exe sidtype SMS_Bridge unrestricted | Out-Null
 if ($LASTEXITCODE) { throw 'Cannot enable service SID' }
 Protect-MessageStore
