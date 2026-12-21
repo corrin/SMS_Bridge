@@ -69,7 +69,7 @@ jobs:
           if ($libs.Count -ne 5 -or ($libs | Where-Object { $_ -ne 'SMS_Bridge/1.0.0' -and !$_.EndsWith("/$env:PATCH") })) { throw 'Dependency mismatch' }
           $files = Get-ChildItem ../package -File | Where-Object { $_.Extension -in '.dll','.exe' -or $_.Name -in 'SMS_Bridge.runtimeconfig.json','SMS_Bridge.deps.json','appsettings.json' }
           $config = Get-Content ../package/appsettings.json -Raw | ConvertFrom-Json
-          if ($config.BRIDGE_API_KEY -or $config.Principle.API_KEY -or $config.Principle.WEBHOOK_SECRET -or $config.Providers.SmsGate.Password -or $config.Providers.SmsGate.SigningKey) { throw 'Unsafe settings' }
+          if ($config.SMS_REVIEW_KEY -or $config.BRIDGE_API_KEY -or $config.Principle.API_KEY -or $config.Principle.WEBHOOK_SECRET -or $config.Providers.SmsGate.Password -or $config.Providers.SmsGate.SigningKey) { throw 'Unsafe settings' }
           Compress-Archive -LiteralPath $files.FullName -DestinationPath ../bridge.zip
           "digest=$((Get-FileHash ../bridge.zip).Hash.ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
