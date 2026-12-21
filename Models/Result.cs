@@ -54,7 +54,13 @@ namespace SMS_Bridge.Models
     public record PhoneStatusResponse(
         bool Up,
         string Detail
-    );
+    )
+    {
+        public DateTimeOffset? ObservedAt { get; init; }
+        public DateTimeOffset? LastPingAt { get; init; }
+        public DateTimeOffset? LastIncomingAt { get; init; }
+        public string? OperationalDetail { get; init; }
+    }
 
     public record MessageStatusRecord(
         SmsBridgeId SMSBridgeID,

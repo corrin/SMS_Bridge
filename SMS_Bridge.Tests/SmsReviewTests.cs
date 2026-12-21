@@ -15,12 +15,45 @@ namespace SMS_Bridge.Tests;
 public partial class SmsGateTests
 {
     private readonly FrozenClock _now = new() { Now = DateTimeOffset.Parse("2026-12-21T14:00:00+13:00") };
-    private PrincipleOutboundSmsStore Store() => new(_config, Path.Combine(_dir.FullName, "msg_guids"));
+    private PrincipleOutboundSmsStore Store()
+    {
+        var dir = Path.Combine(_dir.FullName, "msg_guids");
+        Directory.CreateDirectory(Path.Combine(dir, "reviews"));
+        return new(_config, dir);
+    }
     private PrincipleOutboundSmsMapRecord Text(string name, int attempt = 0) =>
         new(name, Guid.NewGuid().ToString(), "+6421000000", "p", "practice", "synthetic body",
             _now.Now.AddMinutes(-40), Delivery: new(OutboundSmsStatus.AwaitingResult,
                 GatewayAttempt: attempt, SentAt: _now.Now.AddMinutes(-40)));
     private static ReviewChoice Choice => new(0, "staff", "no_further_contact");
+
+    [Fact]
+    public async Task Signed_observation_times_are_utc_and_never_inferred_from_startup_or_age_text()
+    {
+        var gateway = Provider(_now);
+        var queue = new SmsQueueService(gateway, _config, new BridgeHealth(), Store(),
+            new PrincipleApiClient(new HttpClient(_phone), _config, new(_config)), _now);
+        var first = queue.ReviewStatus(await gateway.PhoneStatusAsync());
+        Assert.Null(first.LastPingAt);
+        Assert.Null(first.LastIncomingAt);
+        var ping = _now.Now;
+        await gateway.ReceiveAsync(Hook("signed", ping: true));
+        await gateway.ReceiveAsync(Hook("sms", message: "SMS-BRIDGE-HEARTBEAT", receivedAt: ping.AddMinutes(-2)));
+        _now.Now = ping.AddSeconds(186);
+        await gateway.ReceiveAsync(Hook("signed", ping: true));
+        var current = queue.ReviewStatus(await gateway.PhoneStatusAsync());
+        Assert.Equal(ping, current.LastPingAt);
+        Assert.Equal(TimeSpan.Zero, current.LastPingAt!.Value.Offset);
+        Assert.Equal(ping.AddMinutes(-2), current.LastIncomingAt);
+        Assert.Equal(_now.Now, current.ObservedAt);
+        Assert.Contains("186s ago", current.Detail);
+        Assert.Equal("Gateway connected", current.OperationalDetail);
+        _now.Now = ping.AddMinutes(11);
+        var stale = queue.ReviewStatus(await gateway.PhoneStatusAsync());
+        Assert.Equal("Gateway ping overdue", stale.OperationalDetail);
+        Assert.Equal(ping, stale.LastPingAt);
+        Assert.False(stale.OperationalUp);
+    }
 
     [Fact]
     public async Task Restart_polls_original_attempts_without_resending_before_and_after_review()
@@ -96,10 +129,10 @@ public partial class SmsGateTests
         var before = File.ReadAllBytes(file);
         Assert.Null(await store.ReviewAsync(id, Choice with { Attempt = 1 }, _now));
         var dir = Path.Combine(_dir.FullName, "msg_guids", "reviews");
-        File.WriteAllText(dir, "blocked");
+        Directory.Delete(dir);
         await Assert.ThrowsAnyAsync<IOException>(() => store.ReviewAsync(id, Choice, _now));
         Assert.Null(Assert.Single(await store.ReviewsAsync(_now.Now)).Review);
-        File.Delete(dir);
+        Directory.CreateDirectory(dir);
         var results = await Task.WhenAll(store.ReviewAsync(id, Choice, _now), store.ReviewAsync(id, Choice, _now));
         Assert.NotNull(results[0]);
         Assert.Equal(results[0], results[1]);
