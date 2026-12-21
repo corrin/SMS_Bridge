@@ -5,7 +5,7 @@ using SMS_Bridge.SmsProviders;
 
 namespace SMS_Bridge.Services
 {
-    public class PrincipleOutboundSmsStore
+    public partial class PrincipleOutboundSmsStore
     {
         private readonly SemaphoreSlim SaveLock = new(1, 1);
         private readonly string DirectoryPath;
@@ -123,7 +123,8 @@ namespace SMS_Bridge.Services
         {
             var records = await LoadAsync();
             return records
-                .Where(r => r.Delivery?.Status == OutboundSmsStatus.Failed && !ClearedByLaterSend(r, records))
+                .Where(r => r.Delivery?.Status == OutboundSmsStatus.Failed && !ClearedByLaterSend(r, records)
+                    && !(Guid.TryParse(r.SmsBridgeId, out var id) && HasReview(id, r.Delivery.GatewayAttempt)))
                 .Select(r => new FailedSms(
                     PrincipleMessageId: r.PrincipleMessageId,
                     PatientId: r.PatientId,

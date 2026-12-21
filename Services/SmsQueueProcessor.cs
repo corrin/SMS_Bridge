@@ -17,7 +17,7 @@ namespace SMS_Bridge.Services
         // when someone chose to send it, still goes straight out.
         private static readonly TimeSpan HeldAfter = TimeSpan.FromMinutes(15);
 
-        private static readonly TimeSpan ReviewAfter = TimeSpan.FromMinutes(15);
+        internal static readonly TimeSpan ReviewAfter = TimeSpan.FromMinutes(15);
 
         // The phone counts as not confirming once a send waits this long for its result. While it
         // isn't confirming, one held text goes out every TestEvery to test it, and nothing else.
@@ -40,12 +40,13 @@ namespace SMS_Bridge.Services
         // New texts wait here for the next pass, so queueing never waits on a send in progress.
         private readonly ConcurrentQueue<(SmsBridgeId Id, Job Job)> _incoming = new();
         private bool _loaded;
-        private string? _heldBecause;
+        private volatile string? _heldBecause;
         private DateTimeOffset? _unconfirmedSince;
         private DateTimeOffset? _lastTestAt;
         // Read by phone-status without the queue lock, so a send in progress never delays it.
         private volatile string? _notConfirming;
-        private volatile string? _needsReview;
+        private volatile (Guid Id, int Attempt)[] _overdue = [];
+        private volatile int _directOverdue;
         private long _lastConfirmedTicks;
         private int _processing;
         private int _reporting;
@@ -418,10 +419,32 @@ namespace SMS_Bridge.Services
         // Texts going nowhere mean texts aren't going out, however healthy the phone link looks.
         public PhoneStatusResponse WithSends(PhoneStatusResponse phone)
         {
-            var notConfirming = _notConfirming ?? _needsReview;
+            var notConfirming = _notConfirming ?? Uncertain(_directOverdue + _overdue.Length);
             return notConfirming == null
                 ? phone
                 : new PhoneStatusResponse(Up: false, Detail: $"{phone.Detail}, texts: {notConfirming}");
+        }
+
+        private static string? Uncertain(int count) => count == 0 ? null
+            : $"{count} SMS awaiting confirmation over 15 minutes. Check handset before resending";
+
+        public record Status(bool Up, string Detail, bool OperationalUp, string OperationalDetail, int ReviewCount, string? SendHold);
+
+        public Status ReviewStatus(PhoneStatusResponse phone)
+        {
+            var legacy = WithSends(phone);
+            var fault = _notConfirming ?? _heldBecause ?? Uncertain(_directOverdue);
+            return new(legacy.Up, legacy.Detail, phone.Up && fault == null,
+                fault == null ? phone.Detail : $"{phone.Detail}, texts: {fault}",
+                _overdue.Count(x => !_store.HasReview(x.Id, x.Attempt)), _heldBecause);
+        }
+
+        public async Task<ReviewDecision?> ReviewAsync(Guid id, ReviewChoice choice, CancellationToken token)
+        {
+            // Serialize with the phone result so a decision cannot race a retry of this attempt.
+            await _lock.WaitAsync(token);
+            try { return await _store.ReviewAsync(id, choice, _clock); }
+            finally { _lock.Release(); }
         }
 
         private async Task CheckGatewayAsync(SmsGateSmsProvider gateway, DateTimeOffset now)
@@ -435,6 +458,8 @@ namespace SMS_Bridge.Services
                 var (status, error) = await gateway.CheckAsync(id, job.Delivery.GatewayAttempt);
                 if (status is SmsStatus.Sent or SmsStatus.Delivered)
                     await FinishAsync(id, job, OutboundSmsStatus.Sent, null);
+                else if (status == SmsStatus.Failed && job.Principle != null && _store.HasReview(id.Value, job.Delivery.GatewayAttempt))
+                    await FinishAsync(id, job, OutboundSmsStatus.Failed, "Phone reported failure after staff review");
                 else if (status == SmsStatus.Failed)
                     await SendFailedAsync(id, job, error ?? "Gateway reported send failure", confirmedFailure: true);
                 else if (now - job.Delivery.SentAt >= ReviewAfter)
@@ -448,9 +473,9 @@ namespace SMS_Bridge.Services
                 if (status is SmsStatus.Sent or SmsStatus.Delivered or SmsStatus.Failed)
                     job.NextCheckAt = null;
             }
-            var unresolved = _jobs.Values.Count(j => j.NextCheckAt != null);
-            _needsReview = unresolved == 0 ? null
-                : $"{unresolved} SMS awaiting confirmation over 15 minutes. Check handset before resending";
+            _directOverdue = _jobs.Values.Count(j => j.NextCheckAt != null && j.Principle == null);
+            _overdue = _jobs.Where(x => x.Value.NextCheckAt != null && x.Value.Principle != null)
+                .Select(x => (x.Key.Value, x.Value.Delivery.GatewayAttempt)).ToArray();
         }
 
         private async Task SendAsync(SmsBridgeId smsBridgeId, Job job)
