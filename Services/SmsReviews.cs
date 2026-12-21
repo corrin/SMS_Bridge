@@ -17,8 +17,9 @@ public record ReviewDetail(ReviewItem Item, string Body, LaterText[] Later,
 
 public static class SmsReviews
 {
-    public static void MapSmsReviews(this WebApplication app, string key)
+    public static void MapSmsReviews(this WebApplication app, string key, string? switchMarker = null)
     {
+        switchMarker ??= Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory) + ".switch";
         var expected = Encoding.UTF8.GetBytes(key);
         var marker = new object();
         app.Use(async (context, next) =>
@@ -47,6 +48,7 @@ public static class SmsReviews
             await store.DetailAsync(id, clock.GetUtcNow()) is { } detail ? Results.Ok(detail) : Results.NotFound());
         group.MapPost("/{id:guid}", async (Guid id, ReviewChoice choice, SmsQueueService queue, CancellationToken token) =>
         {
+            if (File.Exists(switchMarker)) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
             if (choice.Attempt is null or < 0 || string.IsNullOrWhiteSpace(choice.Reviewer)
                 || choice.Reviewer.Length > 254 || choice.Reviewer.Any(char.IsControl)
                 || choice.Reason is not ("contacted_separately" or "no_further_contact"))
@@ -58,11 +60,6 @@ public static class SmsReviews
 
 public partial class PrincipleOutboundSmsStore
 {
-    private string ReviewPath(Guid id, int attempt) =>
-        Path.Combine(DirectoryPath, "reviews", $"{id:D}-{attempt}.json");
-
-    public bool HasReview(Guid id, int attempt) => File.Exists(ReviewPath(id, attempt));
-
     private static string State(PrincipleOutboundSmsMapRecord r) => r.Delivery?.Status switch
     {
         OutboundSmsStatus.Pending => "pending",
@@ -72,15 +69,13 @@ public partial class PrincipleOutboundSmsStore
         _ => "unknown"
     };
 
-    private ReviewItem? Item(PrincipleOutboundSmsMapRecord r, DateTimeOffset now)
+    private static ReviewItem? Item(PrincipleOutboundSmsMapRecord r, DateTimeOffset now)
     {
         if (r.Delivery is not { } d || !Guid.TryParse(r.SmsBridgeId, out var id)) return null;
         var open = d.Status == OutboundSmsStatus.AwaitingResult && now - d.SentAt >= SmsQueueService.ReviewAfter;
         if (!open && d.Status is not (OutboundSmsStatus.Failed or OutboundSmsStatus.Sent)) return null;
-        ReviewDecision? decision = null;
-        if (HasReview(id, d.GatewayAttempt))
-            decision = JsonSerializer.Deserialize<ReviewDecision>(File.ReadAllText(ReviewPath(id, d.GatewayAttempt)))
-                ?? throw new InvalidDataException("Unreadable review");
+        var decision = d.Reviewed && d.Review is { } review
+            ? new ReviewDecision(review.At, review.Reviewer, review.Reason) : null;
         if (!open && decision == null) return null;
         return new(id, d.GatewayAttempt, r.PrincipleMessageId, r.PatientId, r.PatientPhoneNumber, r.ReceivedAt, State(r), decision);
     }
@@ -93,18 +88,20 @@ public partial class PrincipleOutboundSmsStore
         await SaveLock.WaitAsync();
         try
         {
-            var r = (await LoadUnsafeAsync()).SingleOrDefault(x => x.SmsBridgeId == id.ToString());
-            var now = clock.GetUtcNow();
+            var records = await LoadUnsafeAsync();
+            var r = records.SingleOrDefault(x => x.SmsBridgeId == id.ToString());
+            var now = clock.GetUtcNow().ToUniversalTime();
             if (r == null || Item(r, now) is not { Status: "unconfirmed" } item || item.Attempt != choice.Attempt)
                 return null;
             if (item.Review is { } existing)
                 return existing.Reviewer == choice.Reviewer && existing.Reason == choice.Reason ? existing : null;
 
-            var decision = new ReviewDecision(now, choice.Reviewer, choice.Reason);
-            var path = ReviewPath(id, item.Attempt);
-            await File.WriteAllTextAsync(path + ".tmp", JsonSerializer.Serialize(decision));
-            File.Move(path + ".tmp", path);
-            return decision;
+            var review = new SmsReview(item.Attempt, now, choice.Reviewer, choice.Reason);
+            records[records.IndexOf(r)] = r with { Delivery = r.Delivery! with { Review = review } };
+            await SaveUnsafeAsync(records);
+            Logger.LogInfo(SmsProviders.SmsProviderType.SmsGate, "SmsReviewed",
+                $"attempt={review.Attempt} reason={review.Reason}", new SmsBridgeId(id));
+            return new(now, choice.Reviewer, choice.Reason);
         }
         finally { SaveLock.Release(); }
     }

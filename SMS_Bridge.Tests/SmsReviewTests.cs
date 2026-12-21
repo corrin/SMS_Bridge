@@ -15,12 +15,7 @@ namespace SMS_Bridge.Tests;
 public partial class SmsGateTests
 {
     private readonly FrozenClock _now = new() { Now = DateTimeOffset.Parse("2026-12-21T14:00:00+13:00") };
-    private PrincipleOutboundSmsStore Store()
-    {
-        var dir = Path.Combine(_dir.FullName, "msg_guids");
-        Directory.CreateDirectory(Path.Combine(dir, "reviews"));
-        return new(_config, dir);
-    }
+    private PrincipleOutboundSmsStore Store() => new(_config, Path.Combine(_dir.FullName, "msg_guids"));
     private PrincipleOutboundSmsMapRecord Text(string name, int attempt = 0) =>
         new(name, Guid.NewGuid().ToString(), "+6421000000", "p", "practice", "synthetic body",
             _now.Now.AddMinutes(-40), Delivery: new(OutboundSmsStatus.AwaitingResult,
@@ -72,8 +67,10 @@ public partial class SmsGateTests
         Assert.True(q.ReviewStatus(new(true, "ok")).OperationalUp);
         Assert.Empty(_phone.Posts);
         var id = Guid.Parse(a.SmsBridgeId);
-        var decision = await store.ReviewAsync(id, Choice, _now);
+        var decision = await q.ReviewAsync(id, Choice, default);
         Assert.NotNull(decision);
+        Assert.Equal(1, q.ReviewStatus(new(true, "ok")).ReviewCount);
+        Assert.False(q.ReviewStatus(new(true, "ok")).Up);
         q = Restart();
         await q.ProcessAsync();
         var outage = q.ReviewStatus(new(false, "offline"));
@@ -101,11 +98,14 @@ public partial class SmsGateTests
     }
 
     [Fact]
-    public async Task Unreviewed_late_failure_keeps_the_normal_retry_and_terminal_alert()
+    public async Task Stray_file_with_no_review_key_cannot_suppress_retry_or_terminal_alert()
     {
         var store = Store();
         var a = Text("one");
         await store.AddAsync(a);
+        var stray = Directory.CreateDirectory(Path.Combine(_dir.FullName, "msg_guids", "reviews"));
+        File.WriteAllText(Path.Combine(stray.FullName, $"{a.SmsBridgeId}-0.json"), "{}");
+        Assert.Null(Assert.Single(await store.ReviewsAsync(_now.Now)).Review);
         _phone.Posts.Add(Guid.Parse(a.SmsBridgeId));
         _phone.State = "Failed";
         var q = new SmsQueueService(Provider(_now), _config, new BridgeHealth(), store,
@@ -119,7 +119,7 @@ public partial class SmsGateTests
     }
 
     [Fact]
-    public async Task Review_is_atomic_idempotent_and_does_not_rewrite_delivery()
+    public async Task Review_is_atomic_idempotent_and_preserves_the_delivery_result()
     {
         var store = Store();
         var a = Text("one");
@@ -128,17 +128,45 @@ public partial class SmsGateTests
         var file = Directory.GetFiles(Path.Combine(_dir.FullName, "msg_guids")).Single();
         var before = File.ReadAllBytes(file);
         Assert.Null(await store.ReviewAsync(id, Choice with { Attempt = 1 }, _now));
-        var dir = Path.Combine(_dir.FullName, "msg_guids", "reviews");
-        Directory.Delete(dir);
-        await Assert.ThrowsAnyAsync<IOException>(() => store.ReviewAsync(id, Choice, _now));
+        using (File.Open(file + ".tmp", FileMode.Create, FileAccess.Write, FileShare.None))
+            await Assert.ThrowsAnyAsync<IOException>(() => store.ReviewAsync(id, Choice, _now));
+        Assert.Equal(before, File.ReadAllBytes(file));
         Assert.Null(Assert.Single(await store.ReviewsAsync(_now.Now)).Review);
-        Directory.CreateDirectory(dir);
         var results = await Task.WhenAll(store.ReviewAsync(id, Choice, _now), store.ReviewAsync(id, Choice, _now));
         Assert.NotNull(results[0]);
         Assert.Equal(results[0], results[1]);
         Assert.Null(await store.ReviewAsync(id, Choice with { Reviewer = "other" }, _now));
-        Assert.Equal(before, File.ReadAllBytes(file));
-        Assert.Single(Directory.GetFiles(dir));
+        Assert.Single(Directory.GetFileSystemEntries(Path.GetDirectoryName(file)!));
+        var saved = Assert.Single(await Store().UnfinishedAsync());
+        Assert.Equal(a.Delivery, saved.Delivery! with { Review = null });
+        Assert.True(saved.Delivery!.Reviewed);
+        await store.UpdateAsync(a);
+        await store.UpdateManyAsync([a]);
+        Assert.Equal(results[0], (await Store().DetailAsync(id, _now.Now))!.Item.Review);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.UpdateAsync(a with
+            { Delivery = a.Delivery! with { GatewayAttempt = 1 } }));
+    }
+
+    [Fact]
+    public async Task Reviewed_lookup_survives_expiry_and_late_confirmation_without_a_resend()
+    {
+        var store = Store();
+        var a = Text("one") with { ReceivedAt = _now.Now.AddYears(-5) };
+        await store.AddAsync(a);
+        var id = Guid.Parse(a.SmsBridgeId);
+        var queue = new SmsQueueService(Provider(_now), _config, new BridgeHealth(), store,
+            new PrincipleApiClient(new HttpClient(_phone), _config, new(_config)), _now);
+        await queue.ProcessAsync();
+        var decision = await queue.ReviewAsync(id, Choice, default);
+        Assert.NotNull(decision);
+        await store.AddAsync(Text("two"));
+        _now.Now = _now.Now.AddMinutes(2);
+        _phone.Posts.Add(id);
+        await queue.ProcessAsync();
+        var item = (await Store().DetailAsync(id, _now.Now))!.Item;
+        Assert.Equal("sent", item.Status);
+        Assert.Equal(decision, item.Review);
+        Assert.Single(_phone.Posts);
     }
 
     [Fact]
@@ -198,7 +226,8 @@ public partial class SmsGateTests
             ctx.Connection.LocalPort = port;
             await next();
         });
-        app.MapSmsReviews("private");
+        var marker = Path.Combine(_dir.FullName, "bridge.switch");
+        app.MapSmsReviews("private", marker);
         await app.StartAsync();
         var client = app.GetTestClient();
         const string list = "/smsgateway/reviews/";
@@ -221,7 +250,13 @@ public partial class SmsGateTests
         Assert.Equal("submitted", detail.GetProperty("timeline")[1].GetProperty("event").GetString());
         Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsJsonAsync(path, Choice with { Reason = "sent" })).StatusCode);
         Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsJsonAsync(path, Choice with { Attempt = 3 })).StatusCode);
-        Assert.Equal(HttpStatusCode.OK, (await client.PostAsJsonAsync(path, Choice)).StatusCode);
+        File.WriteAllText(marker, "migration");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await client.PostAsJsonAsync(path, Choice)).StatusCode);
+        Assert.Null(Assert.Single(await store.ReviewsAsync(_now.Now)).Review);
+        File.Delete(marker);
+        var response = await client.PostAsJsonAsync(path, Choice);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("staff", (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("reviewer").GetString());
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync(list + Guid.NewGuid())).StatusCode);
     }
 }
